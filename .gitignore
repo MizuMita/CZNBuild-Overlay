@@ -1,0 +1,26 @@
+# What the program writes on your machine: logs, annotated screenshots, control images
+logs/
+debug/*
+!debug/*.py
+
+# What the program downloads (game catalog, deck pages): it rebuilds them on its own
+cache/
+
+# Machine specific: your imported decks, your own screenshots
+builds/
+samples/
+
+# Personal development journal: kept locally, not part of the public repo
+PLAN.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Windows
+Thumbs.db
+Desktop.ini

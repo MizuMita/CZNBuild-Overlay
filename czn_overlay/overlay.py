@@ -1,0 +1,539 @@
+"""Fenetre d'overlay transparente, cliquable a travers, au-dessus du jeu.
+
+Technique : fenetre Win32 WS_POPUP + WS_EX_LAYERED + WS_EX_TRANSPARENT + WS_EX_TOPMOST,
+mise a jour par UpdateLayeredWindow avec un bitmap 32 bits a alpha par pixel.
+Rien ne touche le jeu : pas de hook, pas de lecture de memoire, pas de clic envoye.
+Les clics traversent la fenetre (WS_EX_TRANSPARENT) et arrivent au jeu normalement.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import math
+from ctypes import wintypes
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from .regions import Region
+
+log = logging.getLogger("czn.overlay")
+
+
+@dataclass
+class DrawItem:
+    """Ce que l'overlay doit dessiner autour d'une carte posee."""
+
+    region: Region
+    color: tuple[int, int, int]
+    label: str = ""
+    outline_width: int = 4
+    label_height: int = 24
+    show_label: bool = True
+    kind: str = "carte"
+    state: str = ""      # "prevue" / "autre" / "normale" / "" : etat d'epiphanie de la carte
+    badge: str = ""      # "check" ✓ / "cross" ✗ : epiphanie du build ou non ; "star" carte
+                         # prioritaire ; "diamond" objet equipe
+
+
+@dataclass
+class Panel:
+    """Petit panneau de texte (par exemple les cartes du build absentes de l'ecran)."""
+
+    region: Region
+    lines: list[tuple[str, tuple[int, int, int]]] = field(default_factory=list)
+    color: tuple[int, int, int] = (235, 235, 235)
+    outline_width: int = 1
+    label: str = ""
+    label_height: int = 18
+    show_label: bool = False
+    badges: list[str] = field(default_factory=list)  # "star"/"diamond"/"" par ligne
+
+user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
+kernel32 = ctypes.windll.kernel32
+
+WS_POPUP = 0x80000000
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+
+SW_SHOWNOACTIVATE = 4
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
+HWND_TOP = 0
+GWL_EXSTYLE = -20
+
+PM_REMOVE = 1
+WM_QUIT = 0x0012
+
+ULW_ALPHA = 2
+ULW_COLORKEY = 1
+AC_SRC_OVER = 0
+AC_SRC_ALPHA = 1
+# Mesures de debug/probe_alpha_lab.py : sur cette machine l'alpha par pixel de
+# UpdateLayeredWindow est ignore (variantes A a K rendues opaques, variante P
+# transparente). La transparence est donc obtenue par couleur cle : tout pixel
+# laisse en KEY_RGB montre le jeu, tout pixel dessine est opaque.
+KEY_RGB = (255, 0, 255)      # fond de l'overlay = transparent a l'ecran
+KEY_COLORREF = 0x00FF00FF    # KEY_RGB au format GDI (0x00BBGGRR)
+SHADOW_RGB = (12, 12, 16)    # liseré sombre : cadres lisibles sur fond clair et sombre
+OFF_BUILD_RGB = (122, 128, 140)  # cadre discret : carte posee, mais epiphanie differente du build
+DELETE_RGB = (232, 62, 62)   # cadre rouge : carte proposee hors build = carte a supprimer
+BADGE_OUTLINE_RGB = (8, 8, 12)   # contour des icones de priorite (visible sur toute couleur)
+BADGE_FILL_RGB = (250, 250, 252)
+BADGE_INNER_RGB = (18, 18, 26)   # cœur sombre : l'icone se lit comme un logo, pas comme une tache
+BI_RGB = 0
+DIB_RGB_COLORS = 0
+
+WNDPROCTYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROCTYPE),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaBlendFlags", ctypes.c_ubyte),
+    ]
+
+
+class OverlayWindow:
+    """Overlay opaque seulement la ou on dessine (rectangles + etiquettes)."""
+
+    CLASS_NAME = "CZNOverlayWindow"
+    _class_registered = False   # la classe Win32 est partagee par le processus
+
+    def __init__(self, left: int, top: int, width: int, height: int, title: str = "CZN Overlay") -> None:
+        self.left, self.top, self.width, self.height = int(left), int(top), int(width), int(height)
+        self.title = title
+        self.hwnd = None
+        self._hwnd_screen = None
+        self._mem_dc = None
+        self._bitmap = None
+        self._buffer = None
+        self._old_bitmap = None
+        self._font_cache: dict[int, object] = {}
+        self._registered = False
+        self._wnd_proc = WNDPROCTYPE(self._wnd_proc)  # reference garde vie
+
+    # -- creation ---------------------------------------------------------
+    def _register_class(self) -> None:
+        # La classe Win32 est partagee par le processus : si l'overlay doit etre recree
+        # (fenetre perdue), une seconde instance ne peut pas la reinventer — et l'erreur
+        # remonte alors comme un echec. Le drapeau est donc de classe, pas d'instance.
+        if OverlayWindow._class_registered:
+            self._registered = True
+            return
+        instance = kernel32.GetModuleHandleW(None)
+        cursor = user32.LoadCursorW(0, 0x7F)  # IDC_ARROW
+
+        info = WNDCLASSEXW()
+        info.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        info.style = 0
+        info.lpfnWndProc = self._wnd_proc
+        info.cbClsExtra = 0
+        info.cbWndExtra = 0
+        info.hInstance = instance
+        info.hIcon = None
+        info.hCursor = cursor
+        info.hbrBackground = 0
+        info.lpszMenuName = None
+        info.lpszClassName = self.CLASS_NAME
+        info.hIconSm = None
+        if not user32.RegisterClassExW(ctypes.byref(info)):
+            # Une classe du meme nom existe deja (autre instance, autre run dans le meme
+            # processus) : ce n'est pas genant, CreateWindowExW tranchera.
+            log.warning("RegisterClassExW refused: class %s is already in use", self.CLASS_NAME)
+        OverlayWindow._class_registered = True
+        self._registered = True
+
+    def _wnd_proc(self, hwnd, message, wparam, lparam) -> int:
+        if message == WM_QUIT:
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def create(self) -> None:
+        self._register_class()
+        instance = kernel32.GetModuleHandleW(None)
+        styles = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        hwnd = user32.CreateWindowExW(
+            styles, self.CLASS_NAME, self.title, WS_POPUP,
+            self.left, self.top, self.width, self.height,
+            None, None, instance, None,
+        )
+        if not hwnd:
+            raise OSError(f"CreateWindowExW failed ({ctypes.get_last_error()})")
+        self.hwnd = wintypes.HWND(hwnd)
+
+        user32.SetWindowPos(
+            self.hwnd, HWND_TOPMOST, self.left, self.top, self.width, self.height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+
+        self._hwnd_screen = user32.GetDC(0)
+        self._mem_dc = gdi32.CreateCompatibleDC(self._hwnd_screen)
+        self._allocate()
+
+    def _allocate(self) -> None:
+        if self._bitmap and gdi32:
+            gdi32.SelectObject(self._mem_dc, self._old_bitmap)
+            gdi32.DeleteObject(self._bitmap)
+            self._bitmap = None
+
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        header.biWidth = self.width
+        header.biHeight = -self.height  # ligne par ligne, de haut en bas
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = BI_RGB
+
+        bits = ctypes.c_void_p()
+        bitmap = gdi32.CreateDIBSection(
+            self._mem_dc, ctypes.byref(header), DIB_RGB_COLORS, ctypes.byref(bits), None, 0
+        )
+        if not bitmap:
+            raise OSError("CreateDIBSection failed")
+        self._old_bitmap = gdi32.SelectObject(self._mem_dc, bitmap)
+        self._bitmap = bitmap
+        self._buffer = (ctypes.c_ubyte * (self.width * self.height * 4)).from_address(bits.value)
+
+    # -- rendu ------------------------------------------------------------
+    def _font(self, size: int):
+        font = self._font_cache.get(size)
+        if font is not None:
+            return font
+        for candidate in ("arial.ttf", "segoeui.ttf", "tahoma.ttf"):
+            try:
+                font = ImageFont.truetype(candidate, size)
+                break
+            except OSError:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+        self._font_cache[size] = font
+        return font
+
+    @staticmethod
+    def _safe(color) -> tuple[int, int, int]:
+        """Evite la couleur cle : un trait de cette couleur serait invisible."""
+        color = tuple(int(c) for c in color)
+        if color == KEY_RGB:
+            return (254, 0, 254)
+        return color
+
+    def build_image(self, items) -> Image.Image:
+        """Dessine l'overlay : fond en couleur cle (transparent), traits opaques.
+
+        Memorise aussi les etiquettes peintes (zone + texte) : sert a ignorer ces
+        etiquettes quand la capture vient de l'ecran, pour ne pas se relire soi-meme.
+        """
+        image = Image.new("RGB", (self.width, self.height), KEY_RGB)
+        draw = ImageDraw.Draw(image)
+        labels: list[tuple[Region, str]] = []
+        self.last_labels = labels
+
+        frames: list[Region] = []
+        label_boxes: list[Region] = []
+        deferred: list[tuple] = []
+
+        for item in items:
+            if isinstance(item, Panel):
+                self._draw_panel(draw, item)
+                continue
+
+            region: Region = item.region
+            color = self._safe(item.color)
+            outline = max(1, int(item.outline_width))
+            if item.state == "autre":
+                # La carte est bien du build, mais l'epiphanie posee n'est pas celle prevue :
+                # cadre gris fin + ✗, pour ne pas la presenter comme un choix a prendre.
+                color = OFF_BUILD_RGB
+                outline = max(1, outline // 2)
+            elif item.state == "off":
+                # Carte proposee qui n'appartient pas au build : cadre rouge = a supprimer.
+                color = DELETE_RGB
+                outline = max(2, outline - 1)
+            elif item.state == "prevue":
+                # L'epiphanie posee est celle du build : cadre le plus marque de l'ecran.
+                outline = outline + 2
+            for grow in (outline + 2, outline + 1):
+                draw.rectangle(
+                    [region.x - grow, region.y - grow, region.right - 1 + grow, region.bottom - 1 + grow],
+                    outline=SHADOW_RGB,
+                )
+            for offset in range(outline):
+                draw.rectangle(
+                    [region.x + offset, region.y + offset, region.right - 1 - offset, region.bottom - 1 - offset],
+                    outline=color,
+                )
+            if item.kind == "relic":
+                # Un objet equipe (relique) se distingue d'une carte par un second cadre.
+                inset = outline + 7
+                for offset in range(max(2, outline // 2)):
+                    draw.rectangle(
+                        [region.x + inset + offset, region.y + inset + offset,
+                         region.right - 1 - inset - offset, region.bottom - 1 - inset - offset],
+                        outline=color,
+                    )
+            if item.badge:
+                self._draw_badge(draw, region, item.badge)
+            frames.append(region)
+            if item.label and item.show_label:
+                deferred.append((item, region, color))
+
+        for item, region, color in deferred:
+            placed = self._place_label(draw, item, region, color, frames, label_boxes)
+            if placed is not None:
+                labels.append(placed)
+        return image
+
+    # -- icones de priorite --------------------------------------------------
+    @staticmethod
+    def _star_points(cx: float, cy: float, radius: float) -> list[tuple[float, float]]:
+        points: list[tuple[float, float]] = []
+        for index in range(10):
+            distance = radius if index % 2 == 0 else radius * 0.45
+            angle = -math.pi / 2 + index * math.pi / 5
+            points.append((cx + distance * math.cos(angle), cy + distance * math.sin(angle)))
+        return points
+
+    def _draw_badge(self, draw: ImageDraw.ImageDraw, region: Region, badge: str, radius: int = 13) -> None:
+        """Logo pose sur le coin haut-droit du cadre : ✓ = l'epiphanie posee est celle du
+        build, ✗ = ce n'est pas la bonne, etoile = carte prioritaire, losange = objet equipe.
+        Tous en polygones : aucun glyph suppose disponible dans la police."""
+        cx, cy = region.right, region.y
+        if badge in ("check", "cross"):
+            # ✓ / ✗ en traits (jamais en glyph : la police pourrait ne pas le contenir)
+            good = badge == "check"
+            fill = (56, 220, 122) if good else (244, 74, 74)
+            segments = ([[(cx - radius, cy), (cx - radius * 0.25, cy + radius * 0.8),
+                          (cx + radius, cy - radius * 0.85)]] if good else
+                        [[(cx - radius * 0.85, cy - radius * 0.85), (cx + radius * 0.85, cy + radius * 0.85)],
+                         [(cx + radius * 0.85, cy - radius * 0.85), (cx - radius * 0.85, cy + radius * 0.85)]])
+            for segment in segments:
+                draw.line(segment, fill=BADGE_OUTLINE_RGB, width=max(5, radius // 2) + 4)
+                draw.line(segment, fill=fill, width=max(4, radius // 2))
+            return
+        if badge == "diamond":
+            points = [(cx, cy - radius), (cx + radius, cy), (cx, cy + radius), (cx - radius, cy)]
+        else:
+            points = self._star_points(cx, cy, radius)
+        draw.polygon(points, fill=BADGE_FILL_RGB, outline=BADGE_OUTLINE_RGB)
+        inner = [(cx + (px - cx) * 0.55, cy + (py - cy) * 0.55) for px, py in points]
+        draw.polygon(inner, fill=BADGE_INNER_RGB, outline=BADGE_OUTLINE_RGB)
+
+    # -- etiquettes ------------------------------------------------------------
+    def _truncate(self, draw: ImageDraw.ImageDraw, label: str, font) -> tuple[str, int, int]:
+        """Raccourcit une etiquette trop longue (elle deborderait sur la carte voisine)."""
+        box = draw.textbbox((0, 0), label, font=font)
+        width, height = box[2] - box[0], box[3] - box[1]
+        limit = max(200, self.width // 3)
+        while width > limit and len(label) > 10:
+            label = label[: len(label) - 3].rstrip() + "..."
+            box = draw.textbbox((0, 0), label, font=font)
+            width, height = box[2] - box[0], box[3] - box[1]
+        return label, width, height
+
+    def _place_label(self, draw: ImageDraw.ImageDraw, item, region: Region,
+                     color: tuple[int, int, int], frames: list[Region],
+                     label_boxes: list[Region]) -> tuple[Region, str] | None:
+        """Pose l'etiquette autour du cadre : au-dessus de la carte si possible, sinon
+        dessous, puis sur les cotes. Une etiquette ne doit jamais recouvrir une AUTRE
+        carte ni une autre etiquette ; faute de place elle n'est pas dessinee (mieux
+        qu'une disposition en surimpression qui masque le jeu)."""
+        font = self._font(max(14, int(item.label_height)))
+        label, width, height = self._truncate(draw, item.label, font)
+        pad = max(4, int(item.outline_width) + 3)
+        candidates = [
+            (region.x, region.y - height - 10),      # au-dessus de la carte
+            (region.x, region.bottom + pad),         # sous la carte
+            (region.x - width - pad - 12, region.y), # a gauche
+            (region.right + pad, region.y),          # a droite
+        ]
+        for x, y in candidates:
+            x = max(0, min(int(x), self.width - width - 12))
+            y = max(0, min(int(y), self.height - height - 10))
+            rect = Region(x, y, width + 12, height + 10)
+            if any(frame is not region and rect.overlaps(frame, 0.2) for frame in frames):
+                continue  # masquerait une autre carte
+            if any(rect.overlaps(box, 0.2) for box in label_boxes):
+                continue  # masquerait une autre etiquette
+            self._paint_label(draw, rect, label, width, height, color, font)
+            label_boxes.append(rect)
+            return rect, label
+        return None
+
+    def _paint_label(self, draw: ImageDraw.ImageDraw, rect: Region, label: str,
+                     width: int, height: int, color: tuple[int, int, int], font) -> None:
+        x, y = rect.x, rect.y
+        draw.rectangle([x - 2, y - 2, x + width + 14, y + height + 12], outline=SHADOW_RGB)
+        draw.rectangle([x, y, x + width + 12, y + height + 10], fill=color, outline=color)
+        light = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2] < 150
+        draw.text((x + 6, y + 4), label, font=font, fill=(255, 255, 255) if light else (14, 14, 14))
+
+    def _draw_panel(self, draw: ImageDraw.ImageDraw, panel: Panel) -> None:
+        if not panel.lines:
+            return
+        font = self._font(max(13, int(panel.label_height)))
+        width = max([draw.textbbox((0, 0), text, font=font)[2] for text, _ in panel.lines] + [80]) + 16
+        height = 12 + 22 * len(panel.lines)
+        region = panel.region
+        x, y = region.x, region.y
+        draw.rectangle([x - 2, y - 2, x + width + 2, y + height + 2], outline=SHADOW_RGB)
+        draw.rectangle([x, y, x + width, y + height], fill=(16, 16, 22), outline=self._safe(panel.color))
+        for index, (text, color) in enumerate(panel.lines):
+            row_y = y + 8 + 22 * index
+            if index < len(panel.badges) and panel.badges[index]:
+                # icone de priorite alignee sur la ligne : etoile = carte que le build
+                # veut prendre, losange = objet a equiper
+                self._draw_badge(draw, Region(x + 10, row_y + 1, 6, 12), panel.badges[index], radius=8)
+                draw.text((x + 28, row_y), text, font=font, fill=self._safe(color))
+            else:
+                draw.text((x + 8, row_y), text, font=font, fill=self._safe(color))
+
+    def paint(self, items) -> None:
+        if not self.hwnd:
+            return
+        image = self.build_image(items)
+        pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(self.height, self.width, 3)
+        alpha = np.full((self.height, self.width, 1), 255, dtype=np.uint8)
+        bgra = np.ascontiguousarray(np.dstack((pixels[..., 2], pixels[..., 1], pixels[..., 0], alpha)))
+        self._buffer[:] = bgra.tobytes()
+        self._update()
+
+    def _update(self) -> None:
+        point = wintypes.POINT(self.left, self.top)
+        size = wintypes.SIZE(self.width, self.height)
+        source = wintypes.POINT(0, 0)
+        ok = user32.UpdateLayeredWindow(
+            self.hwnd, self._hwnd_screen, ctypes.byref(point), ctypes.byref(size),
+            self._mem_dc, ctypes.byref(source), KEY_COLORREF, None, ULW_COLORKEY,
+        )
+        if not ok:
+            raise OSError(f"UpdateLayeredWindow failed ({ctypes.get_last_error()})")
+
+    def clear(self) -> None:
+        self.paint([])
+
+    def move(self, left: int, top: int, width: int, height: int) -> None:
+        width, height = max(1, int(width)), max(1, int(height))
+        if (left, top, width, height) == (self.left, self.top, self.width, self.height):
+            return
+        self.left, self.top, self.width, self.height = int(left), int(top), width, height
+        if self.hwnd:
+            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.left, self.top, width, height, SWP_NOACTIVATE)
+            self._allocate()
+
+    # -- au-dessus du jeu ---------------------------------------------------
+    def ensure_topmost(self) -> bool:
+        """Rappelle la fenetre en tete de la bande « toujours au-dessus ». Faux si elle n'est plus.
+
+        Alt+Tab : la fenetre activee remonte au-dessus de l'overlay dans cette meme bande
+        (le jeu est lui-meme topmost). L'overlay reste vivant mais cache derriere le jeu :
+        sans rappel, plus aucun dessin ne se voit, et F8 n'y change rien.
+
+        Attention mesuree sur Windows : `HWND_TOPMOST` sur une fenetre deja topmost ne deplace
+        rien (Windows ne reordonne pas une fenetre deja dans la bande). Le rappel qui remet
+        vraiment au-dessus est `HWND_TOP`, qui garde le style topmost mais replace en tete.
+        Appele a chaque cycle : ne vole ni focus ni clic (SWP_NOACTIVATE, rien ne bouge).
+        """
+        if not self.hwnd or not user32.IsWindow(self.hwnd):
+            return False
+        if not user32.IsWindowVisible(self.hwnd):
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        user32.SetWindowPos(
+            self.hwnd, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        )
+        if not (user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST):
+            # un autre logiciel lui a retire le style : le rendre, puis remonter en tete
+            user32.SetWindowPos(
+                self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+            user32.SetWindowPos(
+                self.hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        return bool(user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+
+    # -- messages ----------------------------------------------------------
+    def pump(self) -> bool:
+        """Traite les messages de la fenetre. Faux si la fenetre doit fermer."""
+        if not self.hwnd:
+            return True
+        message = wintypes.MSG()
+        while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, PM_REMOVE):
+            if message.message == WM_QUIT:
+                return False
+            user32.TranslateMessage(ctypes.byref(message))
+            user32.DispatchMessageW(ctypes.byref(message))
+        return True
+
+    def close(self) -> None:
+        if not self.hwnd:
+            return
+        try:
+            if self._bitmap:
+                gdi32.SelectObject(self._mem_dc, self._old_bitmap)
+                gdi32.DeleteObject(self._bitmap)
+            if self._mem_dc:
+                gdi32.DeleteDC(self._mem_dc)
+            if self._hwnd_screen:
+                user32.ReleaseDC(0, self._hwnd_screen)
+            user32.DestroyWindow(self.hwnd)
+        finally:
+            self.hwnd = None
+            self._bitmap = None
+            self._mem_dc = None
+            self._hwnd_screen = None
+
+    def is_alive(self) -> bool:
+        return bool(self.hwnd) and bool(user32.IsWindow(self.hwnd))

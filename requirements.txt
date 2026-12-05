@@ -1,0 +1,9 @@
+# Overlay CZN — dependsances. Le socle (capture, overlay, matching) n'utilise que ces paquets.
+# mss / numpy / opencv-python / pillow / requests sont deja installes sur cette machine.
+mss>=9.0
+numpy>=1.26
+opencv-python>=4.9
+pillow>=10.0
+requests>=2.31
+rapidfuzz>=0.11          # appariement flou des noms de cartes (FR/EN, accents)
+rapidocr-onnxruntime>=1.3  # moteur OCR 100% pip (fallback optionnel: pytesseract)

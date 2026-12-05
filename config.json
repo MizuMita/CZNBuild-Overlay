@@ -1,0 +1,162 @@
+{
+  "game_window": {
+    "title_match": "Chaos Zero Nightmare",
+    "process_names": [
+      "ssr-stove-shield.exe"
+    ]
+  },
+  "characters": {
+    "mode": "by_character",
+    "colors": {
+      "1": "#FFD24A",
+      "2": "#4AD0FF",
+      "3": "#FF6FA5"
+    },
+    "fallback_color": "#B9FF4A",
+    "_comment": "3 couleurs distinctes pour les 3 personnages. slot 1 = gauche, 2 = milieu, 3 = droite (ordre de la party)."
+  },
+  "detect": {
+    "profiles": [
+      {
+        "name": "grille-6",
+        "reference": {
+          "width": 1920,
+          "height": 1080
+        },
+        "slots": [
+          {
+            "x": 540,
+            "y": 116,
+            "w": 287,
+            "h": 427
+          },
+          {
+            "x": 540,
+            "y": 569,
+            "w": 287,
+            "h": 379
+          },
+          {
+            "x": 860,
+            "y": 116,
+            "w": 287,
+            "h": 427
+          },
+          {
+            "x": 860,
+            "y": 569,
+            "w": 287,
+            "h": 379
+          },
+          {
+            "x": 1176,
+            "y": 116,
+            "w": 287,
+            "h": 427
+          },
+          {
+            "x": 1176,
+            "y": 569,
+            "w": 287,
+            "h": 379
+          },
+          {
+            "x": 1487,
+            "y": 576,
+            "w": 289,
+            "h": 372
+          },
+          {
+            "x": 1489,
+            "y": 123,
+            "w": 284,
+            "h": 420
+          }
+        ]
+      },
+      {
+        "name": "selection-3",
+        "reference": {
+          "width": 1904,
+          "height": 1041
+        },
+        "slots": [
+          {
+            "x": 300,
+            "y": 150,
+            "w": 356,
+            "h": 562
+          },
+          {
+            "x": 728,
+            "y": 150,
+            "w": 356,
+            "h": 562
+          },
+          {
+            "x": 1156,
+            "y": 150,
+            "w": 356,
+            "h": 562
+          }
+        ]
+      }
+    ],
+    "active_profile": null,
+    "card_slots": [],
+    "name_strip_ratio": 0.16,
+    "min_confidence": 0.55,
+    "match_threshold": 78,
+    "ocr_upscale": 3,
+    "scan_fps": 1.5,
+    "skip_unchanged_frames": true,
+    "name_threshold": 92,
+    "epiphany_min_score": 60,
+    "epiphany_lead": 6,
+    "bonus_threshold": 90,
+    "variant_lead": 0.12,
+    "_comment": "Zones scannees quand aucune calibration n'existe. A ajuster avec 'calibrate'.",
+    "reference": {
+      "width": 1904,
+      "height": 1071
+    }
+  },
+  "overlay": {
+    "outline_width": 5,
+    "label_height": 30,
+    "expand": {
+      "left": 14,
+      "top": 12,
+      "right": 14,
+      "bottom": 26
+    },
+    "show_names": true,
+    "show_missing": false,
+    "show_badges": true,
+    "mark_off_build": false,
+    "remove_card_marks": true,
+    "hide_in_combat": true,
+    "hide_on_remove_card": true,
+    "_comment_badges": "show_badges = symbole pose sur le cadre : ✓ = epiphanie du build, ✗ = autre epiphanie, etoile = carte que le build veut prendre, losange = objet equipe. remove_card_marks = sur l'ecran boutique « Remove card », cadre rouge « À supprimer » sur les cartes du deck qui ne sont pas dans le build (le rouge ne designe supprimer qu'ici). mark_off_build = ailleurs, cadre « Hors build » sur les cartes proposees qui ne sont pas du build : a ecarter du picking, pas a detruire. hide_in_combat = l'overlay s'efface pendant un combat et pendant un discard force : la main du joueur n'a pas besoin d'etre encadree et les cadres y seraient mal poses."
+  },
+  "ocr": {
+    "engine": "auto",
+    "tesseract_cmd": null
+  },
+  "hotkeys": {
+    "toggle": "F8",
+    "rescan": "F9",
+    "cycle_slot_order": "F7",
+    "cycle_profile": "F10",
+    "reload_build": "F11",
+    "quit": "F12"
+  },
+  "build_file": "builds\\team-66ea09a3.json",
+  "log_file": "logs/run.log",
+  "debug_dir": "debug",
+  "capture": {
+    "mode": "window",
+    "_comment": "window = the game window's own content (the overlay is not part of the image). auto = try the window, then the screen. screen = full screenshot."
+  },
+  "_comment": "CZN overlay settings. Coordinates are screen pixels (windowed mode, 1904x1071)."
+}

@@ -1,0 +1,11 @@
+# Fin de ligne : LF dans le depot, CRLF seulement pour les scripts Windows.
+* text=auto
+*.py text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Rien de binaire n'est attendu dans le depot, mais les captures restent telles quelles.
+*.png binary
