@@ -158,6 +158,7 @@ class OverlayWindow:
         self._old_bitmap = None
         self._font_cache: dict[int, object] = {}
         self._registered = False
+        self._last_paint_key: tuple | None = None
         self._wnd_proc = WNDPROCTYPE(self._wnd_proc)  # reference garde vie
 
     # -- creation ---------------------------------------------------------
@@ -485,8 +486,17 @@ class OverlayWindow:
         pixels = np.frombuffer(image.tobytes(), dtype=np.uint8).reshape(self.height, self.width, 3)
         alpha = np.full((self.height, self.width, 1), 255, dtype=np.uint8)
         bgra = np.ascontiguousarray(np.dstack((pixels[..., 2], pixels[..., 1], pixels[..., 0], alpha)))
-        self._buffer[:] = bgra.tobytes()
+        raw = bgra.tobytes()
+        # Meme contenu et meme geometrie que le dernier paint : ne pas remapper la fenetre
+        # layered. UpdateLayeredWindow a chaque cycle recomposait la DWM au-dessus du jeu
+        # pour un identique ; sauter les paint inutiles laisse le jeu respirer et evite
+        # d'accumuler du recomposition sur un jeu fenetre D3D.
+        key = (self.left, self.top, self.width, self.height, hash(raw))
+        if key == self._last_paint_key:
+            return
+        self._buffer[:] = raw
         self._update()
+        self._last_paint_key = key
 
     def _update(self) -> None:
         point = wintypes.POINT(self.left, self.top)
@@ -510,6 +520,7 @@ class OverlayWindow:
         if self.hwnd:
             user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.left, self.top, width, height, SWP_NOACTIVATE)
             self._allocate()
+            self._last_paint_key = None  # geometrie neuve : le prochain paint doit remapper
 
     # -- au-dessus du jeu ---------------------------------------------------
     def ensure_topmost(self) -> bool:
