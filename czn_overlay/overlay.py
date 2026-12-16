@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
+import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -159,6 +160,7 @@ class OverlayWindow:
         self._font_cache: dict[int, object] = {}
         self._registered = False
         self._last_paint_key: tuple | None = None
+        self._last_topmost_fix = 0.0
         self._wnd_proc = WNDPROCTYPE(self._wnd_proc)  # reference garde vie
 
     # -- creation ---------------------------------------------------------
@@ -539,10 +541,16 @@ class OverlayWindow:
             return False
         if not user32.IsWindowVisible(self.hwnd):
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
-        user32.SetWindowPos(
-            self.hwnd, HWND_TOP, 0, 0, 0, 0,
-            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
-        )
+        # Le re-ordonnancement Z (SetWindowPos HWND_TOP) a CHAQUE cycle sollicitait le jeu
+        # fenetre D3D au-dessus duquel cette fenetre vit ; le throtter a ~1 s garde la
+        # recuperation Alt+Tab rapide (sous la seconde) sans toucher le jeu a chaque cycle.
+        now = time.monotonic()
+        if now - self._last_topmost_fix >= 1.0:
+            user32.SetWindowPos(
+                self.hwnd, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+            self._last_topmost_fix = now
         if not (user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST):
             # un autre logiciel lui a retire le style : le rendre, puis remonter en tete
             user32.SetWindowPos(
