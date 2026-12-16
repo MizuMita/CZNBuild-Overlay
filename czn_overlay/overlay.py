@@ -11,6 +11,8 @@ from __future__ import annotations
 import ctypes
 import logging
 import math
+import queue
+import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -97,9 +99,30 @@ BADGE_INNER_RGB = (18, 18, 26)   # cœur sombre : l'icone se lit comme un logo, 
 BI_RGB = 0
 DIB_RGB_COLORS = 0
 
-WNDPROCTYPE = ctypes.CFUNCTYPE(
-    ctypes.c_int, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+QS_ALLINPUT = 0x04FF
+WM_APP_WAKE = 0x8001         # WM_APP + 1 : reveille le fil de la fenetre quand un ordre arrive
+
+# LRESULT = entier de la taille d'un pointeur. L'ancien type (c_int) tronquait les
+# valeurs 64 bits et, sans argtypes, DefWindowProcW recevait des LPARAM tronques.
+LRESULT = ctypes.c_ssize_t
+WNDPROCTYPE = ctypes.WINFUNCTYPE(
+    LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
+user32.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.DefWindowProcW.restype = LRESULT
+user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.MsgWaitForMultipleObjects.argtypes = (wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL,
+                                             wintypes.DWORD, wintypes.DWORD)
+user32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+
+# Cause du « ecran noir + Python ne repond pas » : une fenetre dont le fil ne lit pas ses
+# messages pendant 5 s est remplacee par Windows par une fenetre fantome OPAQUE (noire pour
+# une fenetre layered) a la meme place — pile sur les cartes. Le fil de la fenetre traite
+# desormais ses messages en continu (OverlayHost) ; on coupe aussi le fantome par securite.
+try:
+    user32.DisableProcessWindowsGhosting()
+except Exception:  # pragma: no cover - API toujours presente sur Windows >= XP
+    pass
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -418,9 +441,16 @@ class OverlayWindow:
         """Raccourcit une etiquette trop longue (elle deborderait sur la carte voisine)."""
         box = draw.textbbox((0, 0), label, font=font)
         width, height = box[2] - box[0], box[3] - box[1]
-        limit = max(200, self.width // 3)
-        while width > limit and len(label) > 10:
-            label = label[: len(label) - 3].rstrip() + "..."
+        # Limite en pixels absolus : la fenetre est dimensionnee sur les cartes, une limite
+        # « tiers de la fenetre » tombait a 200 px et coupait toutes les etiquettes.
+        limit = max(260, min(720, self.width - 16))
+        # Ancienne boucle : « retirer 3 caracteres puis ajouter "..." » ne raccourcissait
+        # jamais l'etiquette (3 de moins, 3 de plus) -> boucle infinie, fenetre gelee,
+        # fantome noir et « Python ne repond pas » des qu'une etiquette depassait.
+        base = label
+        while width > limit and len(base) > 8:
+            base = base[:-1].rstrip()
+            label = base + "..."
             box = draw.textbbox((0, 0), label, font=font)
             width, height = box[2] - box[0], box[3] - box[1]
         return label, width, height
@@ -502,6 +532,8 @@ class OverlayWindow:
             return
         font = self._font(max(13, int(panel.label_height)))
         width = max([draw.textbbox((0, 0), text, font=font)[2] for text, _ in panel.lines] + [80]) + 16
+        if any(panel.badges):
+            width += 20   # les lignes a icone sont decalees de 20 px
         height = 12 + 22 * len(panel.lines)
         region = panel.region
         x, y = region.x, region.y
@@ -512,7 +544,7 @@ class OverlayWindow:
             if index < len(panel.badges) and panel.badges[index]:
                 # icone de priorite alignee sur la ligne : etoile = carte que le build
                 # veut prendre, losange = objet a equiper
-                self._draw_badge(draw, Region(x + 10, row_y + 1, 6, 12), panel.badges[index], radius=8)
+                self._draw_badge(draw, Region(x + 10, row_y + 9, 6, 12), panel.badges[index], radius=7)
                 draw.text((x + 28, row_y), text, font=font, fill=self._safe(color))
             else:
                 draw.text((x + 8, row_y), text, font=font, fill=self._safe(color))
@@ -647,3 +679,160 @@ class OverlayWindow:
 
     def is_alive(self) -> bool:
         return bool(self.hwnd) and bool(user32.IsWindow(self.hwnd))
+
+
+class OverlayHost:
+    """L'overlay sur un fil dedie, qui ne fait QUE traiter les messages de sa fenetre.
+
+    Avant, la fenetre appartenait au fil de la boucle (capture + OCR) et ses messages
+    n'etaient lus que deux fois par cycle. Un OCR long (chargement du modele, ecran a
+    100+ blocs), une capture lente ou un sleep suffisaient a depasser 5 s : Windows
+    declarait la fenetre gelee (« Python ne repond pas ») et posait a sa place un fantome
+    opaque noir sur les cartes. Ici, le fil de la fenetre attend ses messages en continu
+    (MsgWaitForMultipleObjects) et execute les ordres de la boucle (peindre, deplacer,
+    masquer) qu'on lui poste ; la boucle peut mettre 10 s a faire son OCR, la fenetre
+    reste vivante. Meme interface que OverlayWindow pour app.py.
+    """
+
+    def __init__(self, left: int, top: int, width: int, height: int, title: str = "CZN Overlay") -> None:
+        self.window = OverlayWindow(left, top, width, height, title)
+        self._calls: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread: threading.Thread | None = None
+        self._thread_id = 0
+        self._alive = False
+        self._stopping = False
+        self._quit = False
+
+    # -- attributs lus par la boucle ----------------------------------------------
+    @property
+    def hidden(self) -> bool:
+        return self.window.hidden
+
+    @property
+    def last_labels(self) -> list:
+        return list(getattr(self.window, "last_labels", []) or [])
+
+    @property
+    def hwnd(self):
+        return self.window.hwnd
+
+    # -- fil de la fenetre --------------------------------------------------------
+    def create(self, timeout: float = 10.0) -> None:
+        ready = threading.Event()
+        failure: list[BaseException] = []
+
+        def main() -> None:
+            self._thread_id = kernel32.GetCurrentThreadId()
+            try:
+                self.window.create()
+            except BaseException as exc:  # remonte a l'appelant
+                failure.append(exc)
+                ready.set()
+                return
+            self._alive = True
+            ready.set()
+            try:
+                self._loop()
+            except Exception:
+                log.exception("overlay window thread crashed")
+            finally:
+                self._alive = False
+                self._drain(cancel=True)
+                try:
+                    self.window.close()   # DestroyWindow doit venir du fil proprietaire
+                except Exception:
+                    log.exception("overlay window close failed")
+
+        self._thread = threading.Thread(target=main, name="czn-overlay-window", daemon=True)
+        self._thread.start()
+        if not ready.wait(timeout):
+            raise OSError("overlay window thread did not start")
+        if failure:
+            raise failure[0]
+
+    def _loop(self) -> None:
+        message = wintypes.MSG()
+        while not self._stopping:
+            while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, PM_REMOVE):
+                if message.message == WM_QUIT:
+                    self._quit = True
+                    return
+                user32.TranslateMessage(ctypes.byref(message))
+                user32.DispatchMessageW(ctypes.byref(message))
+            self._drain()
+            if self._stopping:
+                break
+            # dort jusqu'au prochain message ou ordre, 50 ms maximum
+            user32.MsgWaitForMultipleObjects(0, None, False, 50, QS_ALLINPUT)
+
+    def _drain(self, cancel: bool = False) -> None:
+        while True:
+            try:
+                fn, args, done, box = self._calls.get_nowait()
+            except queue.Empty:
+                return
+            if not cancel:
+                try:
+                    box["value"] = fn(*args)
+                except BaseException as exc:
+                    box["error"] = exc
+            done.set()
+
+    def _call(self, fn, *args, default=None, timeout: float = 4.0):
+        """Execute `fn` sur le fil de la fenetre et rend son resultat (jamais de blocage infini)."""
+        if not self._alive or self._thread is None:
+            return default
+        if threading.get_ident() == self._thread.ident:
+            return fn(*args)
+        done = threading.Event()
+        box: dict = {}
+        self._calls.put((fn, args, done, box))
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_APP_WAKE, 0, 0)
+        if not done.wait(timeout):
+            log.warning("overlay window thread busy: %s skipped", getattr(fn, "__name__", fn))
+            return default
+        if "error" in box:
+            raise box["error"]
+        return box.get("value", default)
+
+    # -- meme interface que OverlayWindow --------------------------------------
+    def paint(self, items) -> None:
+        self._call(self.window.paint, list(items))
+
+    def clear(self) -> None:
+        self._call(self.window.clear)
+
+    def build_image(self, items):
+        if not self._alive:
+            return self.window.build_image(items)
+        return self._call(self.window.build_image, list(items))
+
+    def move(self, left: int, top: int, width: int, height: int) -> None:
+        self._call(self.window.move, left, top, width, height)
+
+    def hide(self) -> None:
+        self._call(self.window.hide)
+
+    def show(self) -> None:
+        self._call(self.window.show)
+
+    def ensure_topmost(self) -> bool:
+        if not self._alive:
+            return False
+        # pas de reponse a temps = fil occupe, pas fenetre perdue : ne pas la recreer
+        return bool(self._call(self.window.ensure_topmost, default=True))
+
+    def pump(self) -> bool:
+        """Les messages sont traites par le fil de la fenetre : rien a faire ici."""
+        return not self._quit
+
+    def is_alive(self) -> bool:
+        return self._alive and self.window.is_alive()
+
+    def close(self) -> None:
+        self._stopping = True
+        if self._thread_id:
+            user32.PostThreadMessageW(self._thread_id, WM_APP_WAKE, 0, 0)
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=3.0)

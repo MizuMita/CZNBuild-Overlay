@@ -377,18 +377,27 @@ def parse_team_payload(payload: dict[str, Any], catalog: Catalog | None = None) 
                 epiphany_spark=spark_id,
                 epiphany_god=god,
                 priority=1 if (planned or spark_id) else 0,
+                # `k: true` = copie supplementaire de la carte : a obtenir par « Duplicate »
+                duplicate=1 if card_ref.get("k") else 0,
             ))
         for item in member.get("e") or []:
             relic_id = str(item.get("r") or "")
             relic = gear.get(relic_id, {})
             level = item.get("s")
+            slot_name = EQUIP_SLOTS.get(str(relic.get("relicType") or ""), "")
+            descriptions = relic.get("descriptions") or {}
+            description = (descriptions.get(f"s{level}") or relic.get("description")
+                           or next(iter(descriptions.values()), "")) if isinstance(descriptions, dict) else ""
             deck.entries.append(Entry(
                 name=str(relic.get("name") or relic_id),
                 character=name,
                 type="relic",
-                notes=f"item (relic) equipped level {level}" if level else "item (relic) equipped",
+                text=_effect_lines(description),
+                notes=(f"{slot_name or 'item'} equipped level {level}" if level
+                       else f"{slot_name or 'item'} equipped"),
                 id=relic_id,
                 priority=1,
+                equip_slot=slot_name,
             ))
     deck.entries = _merge_duplicates(deck.entries)
     return deck
@@ -629,6 +638,10 @@ def parse_deck_page(text: str) -> Deck:
     return deck
 
 
+# relicType du catalogue -> emplacement d'equipement du personnage
+EQUIP_SLOTS = {"EQUIP_WEAPON": "weapon", "EQUIP_ARMOR": "armor", "EQUIP_ACC": "accessory"}
+
+
 def _merge_duplicates(entries: list[Entry]) -> list[Entry]:
     """Garder une entree par carte (le jeu affiche plusieurs exemplaires du meme nom)."""
     unique: dict[str, Entry] = {}
@@ -656,6 +669,7 @@ def _merge_duplicates(entries: list[Entry]) -> list[Entry]:
         if not known.epiphany_options and entry.epiphany_options:
             known.epiphany_options = entry.epiphany_options
         known.priority = max(known.priority, entry.priority)
+        known.duplicate += entry.duplicate
     merged: list[Entry] = list(unique.values())
     counts: dict[str, int] = {}
     for entry in entries:
@@ -663,6 +677,7 @@ def _merge_duplicates(entries: list[Entry]) -> list[Entry]:
         counts[key] = counts.get(key, 0) + 1
     for entry in merged:
         count = counts.get(str((entry.name or entry.id, entry.character, entry.type)), 1)
+        entry.copies = count
         entry.notes = f"{entry.notes} x{count}".strip() if entry.notes else f"x{count}"
     return merged
 

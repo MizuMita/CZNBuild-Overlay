@@ -308,7 +308,10 @@ class DeckGui:
             self._color_buttons[chr_.name] = swatch
             ttk.Label(row, text=f"{chr_.slot}. {chr_.name}", style="Card.TLabel", width=22
                       ).pack(side="left")
-            ttk.Label(row, text=f"{counts.get(chr_.name, 0)} cards", style="Muted.TLabel").pack(side="left")
+            dup = sum(int(getattr(e, "duplicate", 0) or 0) for e in self.deck.entries
+                      if e.character == chr_.name and e.type != "relic")
+            extra = f"  ·  {dup} to duplicate" if dup else ""
+            ttk.Label(row, text=f"{counts.get(chr_.name, 0)} cards{extra}", style="Muted.TLabel").pack(side="left")
 
     def pick_color(self, character_name: str) -> None:
         if self.deck is None:

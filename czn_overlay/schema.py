@@ -73,6 +73,9 @@ class Entry:
     epiphany_spark: str = ""           # id du spark (add_r_spark_diallos_06)
     epiphany_god: str = ""             # dieu du spark : informatif (l'utilisateur s'en moque)
     priority: int = 0                  # 0 = normale, 1 = prioritaire (etoile sur l'overlay)
+    copies: int = 1                    # exemplaires de cette carte dans le deck final
+    duplicate: int = 0                 # exemplaires a obtenir par « Duplicate » (drapeau k du site)
+    equip_slot: str = ""               # objet : "weapon" / "armor" / "accessory"
 
     def keys(self) -> list[str]:
         """Toutes les chaines normalisees acceptees pour reconnaitre cette carte a l'ecran."""
@@ -190,6 +193,9 @@ class Deck:
                     "epiphany_spark": e.epiphany_spark,
                     "epiphany_god": e.epiphany_god,
                     "priority": e.priority,
+                    "copies": e.copies,
+                    "duplicate": e.duplicate,
+                    "equip_slot": e.equip_slot,
                 }
                 for e in self.entries
             ],
@@ -227,6 +233,9 @@ class Deck:
                     epiphany_spark=str(raw.get("epiphany_spark") or ""),
                     epiphany_god=str(raw.get("epiphany_god") or ""),
                     priority=int(raw.get("priority") or 0),
+                    copies=int(raw.get("copies") or 1),
+                    duplicate=int(raw.get("duplicate") or 0),
+                    equip_slot=str(raw.get("equip_slot") or ""),
                 )
             )
         return deck

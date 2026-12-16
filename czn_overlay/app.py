@@ -24,7 +24,7 @@ from .config import load_config
 from .hotkeys import KeyWatcher
 from .match import Matcher, filter_self_drawn, screen_kind
 from .ocr import create_engine
-from .overlay import DELETE_RGB, DrawItem, OverlayWindow, Panel
+from .overlay import DELETE_RGB, DrawItem, OverlayHost, Panel
 from .regions import Region, profile_slots
 from .schema import load_deck
 
@@ -75,7 +75,7 @@ class OverlayApp:
         self.window_grabber = WindowPixelGrabber()
         self.last_hwnd: int | None = None
         self.capture_note = ""
-        self.overlay: OverlayWindow | None = None
+        self.overlay: OverlayHost | None = None
         self.keys = KeyWatcher(cfg.get("hotkeys", {}) or {})
         self.enabled = True
         self.profile: str | None = cfg.get("detect.active_profile")
@@ -94,6 +94,7 @@ class OverlayApp:
         self._combat_warned = False
         self._bonus_lines: list[str] | None = None
         self.last_screen_epiphany = ""
+        self.last_duplicate_screen = False
         # optimize : le Matcher et le dernier scan sont reutilises tant que le build,
         # les seuils et l'image du jeu ne changent pas (l'OCR est le poste couteux).
         self._matcher: Matcher | None = None
@@ -214,6 +215,7 @@ class OverlayApp:
         kind = matcher.last_screen_kind or screen_kind(blocks, height)
         offers = list(matcher.last_offers)
         remove_screen = bool(matcher.last_remove_screen)
+        self.last_duplicate_screen = bool(matcher.last_duplicate_screen)
         self.last_screen_epiphany = matcher.screen_epiphany
         for hit in hits:
             hit.color = self.deck.color_for(hit.entry, self.slot_order)
@@ -248,6 +250,45 @@ class OverlayApp:
                 state="off",
                 badge="",
             ))
+        return items
+
+    def duplicate_items(self, hits) -> list:
+        """Ecran « Select a card to Duplicate » : les cartes que le build veut en plusieurs
+        exemplaires, cadre epais + etoile + « Duplicate xN », et un panneau qui liste toutes
+        les copies prevues par le build (visible meme si l'OCR rate une carte)."""
+        outline = int(self.cfg.get("overlay.outline_width", 5))
+        label_height = int(self.cfg.get("overlay.label_height", 30))
+        items: list = []
+        for hit in hits:
+            count = int(getattr(hit.entry, "duplicate", 0) or 0)
+            if count <= 0:
+                continue
+            items.append(DrawItem(
+                region=hit.region,
+                color=tuple(int(c) for c in hit.color),
+                label=f"Duplicate x{count}  {hit.entry.name}",
+                outline_width=outline,
+                label_height=label_height,
+                show_label=True,
+                kind="carte",
+                state="prevue",
+                badge="star",
+            ))
+        lines: list = []
+        badges: list[str] = []
+        for entry in self.deck.entries:
+            count = int(getattr(entry, "duplicate", 0) or 0)
+            if count > 0 and entry.type != "relic":
+                color = tuple(int(c) for c in self.deck.color_for(entry, self.slot_order))
+                lines.append((f"Duplicate x{count}  {entry.name}  ({entry.character})", color))
+                badges.append("star")
+        if lines:
+            rows = [("Build: cards to duplicate", (235, 235, 235))] + lines[:11]
+            # zone reelle du panneau (la fenetre se dimensionne sur les zones : une zone trop
+            # petite rognerait le panneau)
+            width = 60 + 10 * max(len(text) for text, _ in rows)
+            items.append(Panel(Region(8, 8, width, 16 + 22 * len(rows)), rows,
+                               outline_width=2, badges=[""] + badges[:11]))
         return items
 
     def draw_items(self, hits, width: int, height: int, keep_label: str = "") -> list:
@@ -330,7 +371,7 @@ class OverlayApp:
         return True
 
     # -- fenetre dimensionnee sur les cartes ---------------------------------
-    def _content_box(self, items) -> tuple[int, int, int, int] | None:
+    def _content_box(self, items, width: int = 0, height: int = 0) -> tuple[int, int, int, int] | None:
         """Boite englobante des items (coords du jeu), quantifiee a 32 px.
 
         La quantification evite un redimensionnement a chaque micro-mouvement de carte :
@@ -339,12 +380,18 @@ class OverlayApp:
         regions = [it.region for it in items if getattr(it, "region", None) is not None]
         if not regions:
             return None
-        pad = 48
+        # marge large en horizontal : une etiquette (« Crown of Corruption  Armor → … »)
+        # est plus large que sa carte ; trop serree, elle etait rognee par la fenetre
+        pad_x, pad_y = 220, 64
         step = 32
-        x0 = max(0, (min(r.x for r in regions) - pad) // step * step)
-        y0 = max(0, (min(r.y for r in regions) - pad) // step * step)
-        x1 = (max(r.right for r in regions) + pad + step - 1) // step * step
-        y1 = (max(r.bottom for r in regions) + pad + step - 1) // step * step
+        x0 = max(0, (min(r.x for r in regions) - pad_x) // step * step)
+        y0 = max(0, (min(r.y for r in regions) - pad_y) // step * step)
+        x1 = (max(r.right for r in regions) + pad_x + step - 1) // step * step
+        y1 = (max(r.bottom for r in regions) + pad_y + step - 1) // step * step
+        if width > 0:
+            x1 = min(x1, max(x0 + step, width))
+        if height > 0:
+            y1 = min(y1, max(y0 + step, height))
         return (x0, y0, max(step, x1 - x0), max(step, y1 - y0))
 
     def _labels_game(self) -> list:
@@ -361,7 +408,7 @@ class OverlayApp:
         dimensionnee sur les cartes ne sollicite que cette zone. Redimensionnement seul
         quand la boite quantifiee change ; le paint saute quand le contenu est identique.
         """
-        box = self._content_box(items)
+        box = self._content_box(items, width, height)
         if box is None:
             self.overlay.hide()
             return
@@ -417,7 +464,7 @@ class OverlayApp:
                     self._missing_warned = False
                     left, top, width, height, source = bounds
                     if self.overlay is None:
-                        self.overlay = OverlayWindow(left, top, width, height)
+                        self.overlay = OverlayHost(left, top, width, height)
                         self.overlay.create()
                         self.report(f"overlay placed on: {source} {width}x{height} @ ({left},{top})")
                     elif (left, top, width, height) != self.last_frames:
@@ -433,7 +480,7 @@ class OverlayApp:
                             self.overlay.close()
                         except Exception:
                             pass
-                        self.overlay = OverlayWindow(left, top, width, height)
+                        self.overlay = OverlayHost(left, top, width, height)
                         self.overlay.create()
                         self.overlay.ensure_topmost()
                         self.last_signature = ()
@@ -465,6 +512,10 @@ class OverlayApp:
                                 self._combat_warned = True
                                 self.report("combat: overlay hidden (press F8 to force it back)")
                                 log.info("combat screen: overlay hidden")
+                        elif self.last_duplicate_screen:
+                            # Ecran « Select a card to Duplicate » : seules les cartes que le
+                            # build veut en plusieurs exemplaires sont encadrees.
+                            items = self.duplicate_items(hits)
                         elif remove_screen and marks_remove:
                             # Ecran « Remove card » du shop : le jeu y montre les cartes DU DECK.
                             # Le rouge designe celles qui ne font pas partie du build (a detruire) ;
@@ -508,7 +559,8 @@ class OverlayApp:
                                     for h in hits) or "none"
                                 log.info("%d build card(s) | %d to remove | OCR %d blocks | screen %s%s | %s | god read: %s",
                                          len(hits), len(marked), len(blocks), kind,
-                                         " (remove card)" if remove_screen else "", detail,
+                                         " (remove card)" if remove_screen else
+                                         (" (duplicate)" if self.last_duplicate_screen else ""), detail,
                                          self.last_screen_epiphany or "-")
                         else:
                             # rien a dessiner : retirer la fenetre de l'ecran (pas seulement

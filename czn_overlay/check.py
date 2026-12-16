@@ -67,7 +67,8 @@ def run_check(args) -> int:
     word = "To remove" if remove_shop else "Off build"
 
     print(f"image {image.shape[1]}x{image.shape[0]} | engine {getattr(engine, 'name', '?')} | "
-          f"{len(blocks)} OCR blocks | {len(slots)} zone(s) | screen: {kind}{' (remove card)' if remove_shop else ''} | "
+          f"{len(blocks)} OCR blocks | {len(slots)} zone(s) | screen: {kind}{' (remove card)' if remove_shop else ''}"
+          f"{' (duplicate)' if matcher.last_duplicate_screen else ''} | "
           f"screen epiphany: {matcher.screen_epiphany or '-'}")
     if kind == "combat":
         print("combat screen (or a forced discard): the overlay clears itself on this screen.")

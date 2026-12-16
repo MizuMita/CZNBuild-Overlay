@@ -26,6 +26,11 @@ KNOWN_EPIPHANY_NAMES = ("vytor", "secred", "nihilum", "caligo", "circen", "diall
 # « Select 1 card(s) to Remove ».
 REMOVE_CARD_RE = re.compile(r"remove card|\bto remove\b")
 REMOVE_PROMPT_RE = re.compile(r"\bto remove\b|cards? to remove")
+# Flux « Select 1 card(s) to Duplicate » : la carte choisie est copiee dans le deck.
+DUPLICATE_PROMPT_RE = re.compile(r"\bto (duplicate|copy|clone)\b")
+DUPLICATE_WORDS = frozenset({"duplicate", "copy", "clone"})
+# emplacement d'equipement -> mot affiche sur l'etiquette d'un objet
+SLOT_WORDS = {"weapon": "Weapon", "armor": "Armor", "accessory": "Accessory"}
 # Ecran de combat : la main du joueur occupe le bas de l'ecran, les cartes sont inclinées
 # et deja connues. Le build n'y apporte rien. Ancres relevees sur les captures du jeu :
 # une barre de vie « 1234/1234 » et plusieurs nombres isolés dans le tiers superieur
@@ -51,6 +56,7 @@ UI_LABELS = frozenset({
     "buy", "sell", "upgrade", "enhance", "craft", "continue", "confirm", "cancel", "back",
     "leave", "exit", "gold", "free", "remaining", "on sale", "discard", "hand", "end turn",
     "inventory", "party", "deck", "details", "new", "select", "choose",
+    "duplicate", "duplicate card", "duplicate cards", "copy", "copy card", "clone",
 })
 # Textes d'autres fenetres pouvant se trouver sur la zone capturee (Explorateur, bureau).
 SHELL_LABELS = frozenset({"bureau", "nouveau", "nouveau dossier", "python file", "png file",
@@ -62,7 +68,7 @@ SHELL_LABELS = frozenset({"bureau", "nouveau", "nouveau dossier", "python file",
 # prise avec une version precedente de l'overlay les contient encore. Le jeu, lui, ecrit
 # « Epiphany: Vytor » : seuls les mots qui ne peuvent pas commencer une ligne du jeu sont ici.
 OWN_LABEL_RE = re.compile(
-    r"^(to remove|off build|in build|a supprimer|hors build"
+    r"^(to remove|off build|in build|a supprimer|hors build|duplicate x\d|to duplicate"
     r"|epiphanie prevue|epiphanie \w+ prevue"
     r"|epiphany (planned|other|unclear))\b"
 )
@@ -124,6 +130,7 @@ class CardHit:
     planned_lines: list = field(default_factory=list)  # texte d'effet prevu, rappele si besoin
     epiphany_bonus_seen: str = ""  # ligne de bonus reellement posee sur la carte
     planned_bonus: list = field(default_factory=list)  # bonus attendu par le build
+    owners: list = field(default_factory=list)  # objet : tous les personnages du build qui l'equipent
 
     @property
     def color(self) -> tuple[int, int, int]:
@@ -154,8 +161,13 @@ class CardHit:
         (bonus pose vs bonus attendu) est ecrit dans le journal, pas par-dessus le jeu."""
         parts = [self.entry.name]
         if getattr(self.entry, "type", "") == "relic":
-            # un objet doit indiquer a qui il est destine
-            parts.append(f"→ {self.entry.character}")
+            # un objet doit indiquer a qui il est destine — a TOUS ceux du build qui
+            # l'equipent (Crown of Corruption : Rossweisse et Dahlia), pas au premier lu
+            owners = self.owners or [self.entry.character]
+            slot = SLOT_WORDS.get(getattr(self.entry, "equip_slot", ""), "")
+            parts.append(f"{slot} → {' / '.join(owners)}".strip())
+        elif getattr(self.entry, "copies", 1) > 1:
+            parts.append(f"x{self.entry.copies}")
         return "  ".join(parts)
 
     @property
@@ -327,7 +339,9 @@ class Matcher:
                 self._names.append((key, entry))
             for line in entry.text:
                 key = normalize(line)
-                if len(key) >= 8:  # trop court = trop de faux positifs
+                # trop court = trop de faux positifs ; un objet n'est reconnu par son effet
+                # que sur une ligne longue (« Decrease max HP by 10 % » ressemble a une carte)
+                if len(key) >= (24 if entry.type == "relic" else 8):
                     self._texts.append((key, entry))
             self._epiphanies[id(entry)] = _epiphany_variants(entry)
         # Lignes de bonus du catalogue (les « sparks ») : elles permettent de dire
@@ -337,6 +351,14 @@ class Matcher:
         self.screen_epiphany = ""
         self.last_offers: list[OffOffer] = []   # cartes poseees hors build (a supprimer)
         self.last_remove_screen = False          # l'ecran apparu etait le menu « Remove card »
+        self.last_duplicate_screen = False       # l'ecran apparu etait le menu « Duplicate »
+        # objet -> personnages du build qui l'equipent, dans l'ordre de l'equipe
+        self._owners: dict[str, list[str]] = {}
+        for entry in deck.entries:
+            if entry.type == "relic":
+                owners = self._owners.setdefault(normalize(entry.name or entry.id), [])
+                if entry.character not in owners:
+                    owners.append(entry.character)
         self.last_screen_kind = ""               # « combat » / « boutique » / « choix »
         self._bonuses: list[tuple[str, str]] = []
         for line in (known_bonuses or []):
@@ -827,6 +849,7 @@ class Matcher:
         frame_height = image_height or (max(b.bottom for b in blocks) if blocks else 1080)
         self.last_offers = []
         self.last_remove_screen = is_remove_card_screen(blocks)
+        self.last_duplicate_screen = is_duplicate_screen(blocks)
         # Le type d'ecran se decide sur la lecture complete, avant d'epurer les libellés :
         # ce sont justement ces libellés (« End Turn », « Remaining: », « … to Remove »)
         # qui le designent.
@@ -961,6 +984,10 @@ class Matcher:
                     if _center_in(slot, offer.region) or _overlap_ratio(offer.region, slot) >= 0.3:
                         offer.region = slot
                         break
+        for hit in merged:
+            if hit.entry.type == "relic":
+                hit.owners = list(self._owners.get(normalize(hit.entry.name or hit.entry.id),
+                                                   [hit.entry.character]))
         return merged
 
 
@@ -1102,6 +1129,18 @@ def is_remove_card_screen(blocks) -> bool:
     if any(REMOVE_PROMPT_RE.search(key) for key in keys):
         return True
     return "remove" in keys and "skip" in keys
+
+
+def is_duplicate_screen(blocks) -> bool:
+    """L'ecran est-il le flux « Select 1 card(s) to Duplicate » (on COPIE une carte) ?
+
+    Meme prudence que pour « Remove » : l'entree de boutique « Duplicate Card » n'est pas
+    l'ecran de choix ; celui-ci ecrit sa consigne ou ses boutons Duplicate / Skip.
+    """
+    keys = [normalize(block.text) for block in blocks]
+    if any(DUPLICATE_PROMPT_RE.search(key) for key in keys):
+        return True
+    return "skip" in keys and any(key in DUPLICATE_WORDS for key in keys)
 
 
 def screen_kind(blocks, image_height: int = 1080) -> str:
