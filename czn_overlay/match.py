@@ -553,6 +553,13 @@ class Matcher:
                 sample_blocks.append(block)
         raw = " ".join(b.text for b in sample_blocks)
         hit.epiphany_name = self.screen_epiphany or _seen_epiphany_name(raw)
+        # Dieu d'epiphanie affiche a l'ecran (« Epiphany: Vytor ») contre celui que le
+        # build prevu (epiphany_god du deck importe de cznmetadecks). S'ils different,
+        # l'epiphanie posee n'est pas celle du build : le texte du bonus ne le trahira
+        # pas (les variantes d'une carte partagent ses mots), mais le dieu lu le dit.
+        screen_god = normalize(self.screen_epiphany)
+        planned_god = normalize(getattr(entry, "epiphany_god", "") or "")
+        god_mismatch = bool(screen_god and planned_god and screen_god != planned_god)
         lines = [b.text for b in sample_blocks]
         samples = [key for key in (normalize(b.text) for b in sample_blocks) if len(key) >= 4]
         # 1) LA ligne de bonus accordee par le spark (« Reduce Cost of this card by 1 ») :
@@ -570,6 +577,12 @@ class Matcher:
                 hit.epiphany_state = "prevue"
                 hit.epiphany_variant = planned
                 hit.epiphany_bonus_seen = best_bonus
+                return
+            if god_mismatch:
+                # Le dieu affiche a l'ecran n'est pas celui prevu par le build : ce n'est
+                # pas l'epiphanie du build, meme si aucun autre bonus connu ne se lit.
+                hit.epiphany_state = "autre"
+                hit.epiphany_bonus_seen = f"epiphany {self.screen_epiphany}"
                 return
             other = self._other_known_bonus(lines, hit.planned_bonus)
             if other:
@@ -592,7 +605,7 @@ class Matcher:
             planned_cov = covs.get(planned, 0.0)
             rivals = [cov for number, cov in covs.items() if number != planned]
             lead = max(rivals) if rivals else 0.0
-            if planned_cov >= 0.55 and planned_cov >= lead + self.variant_lead:
+            if planned_cov >= 0.55 and planned_cov >= lead + self.variant_lead and not god_mismatch:
                 hit.epiphany_state = "prevue"
                 hit.epiphany_variant = planned
                 return
@@ -616,7 +629,9 @@ class Matcher:
             return
         hit.epiphany_variant = number
         if number == planned:
-            hit.epiphany_state = "prevue"
+            # Si le dieu affiche a l'ecran differe du dieu prevu par le build, ce n'est
+            # pas l'epiphanie du build meme si le texte de la variante correspond.
+            hit.epiphany_state = "autre" if god_mismatch else "prevue"
         elif number == 0:
             hit.epiphany_state = "normale"  # carte posee sans epiphanie : rien a signaler
         else:
