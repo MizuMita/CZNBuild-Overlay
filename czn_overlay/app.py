@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -80,10 +81,11 @@ class OverlayApp:
         self.profile: str | None = cfg.get("detect.active_profile")
         self.slot_order: list[int] = [c.slot for c in self.deck.characters] or [1, 2, 3]
         self.last_signature: tuple = ()
-        # Watchdog auto-reparateur : nombre de cycles consecutifs avec un jeu au noir,
-        # et l'etat « fenetre retiree par le watchdog ».
-        self._dead_cycles = 0
-        self._watchdog_hidden = False
+        # Fenetre dimensionnee sur les cartes (pas fullscreen) : boite englobante courante
+        # en coords du jeu, et decalage des etiquettes peintes (coords locales -> jeu).
+        self._overlay_box: tuple | None = None
+        self._label_shift = (0, 0)
+        self._empty_cycles = 0   # hystérésis : ne masquer qu'apres 2 cycles vides
         self.last_frames: tuple = (0, 0)
         self.report = report or (lambda text: print(text))
         self.stop_requested = False
@@ -204,7 +206,7 @@ class OverlayApp:
         if self.stop_requested:
             return None   # l'arret ne doit pas attendre la fin d'un cycle
         if not from_window:
-            blocks = filter_self_drawn(blocks, list(getattr(self.overlay, "last_labels", []) or []))
+            blocks = filter_self_drawn(blocks, self._labels_game())
         slots = profile_slots(self.cfg, self.profile, width, height)
         matcher = self.matcher()
         hits = matcher.find(blocks, width, slots, height)
@@ -327,6 +329,54 @@ class OverlayApp:
                 log.info("zone profile: %s", self.profile or "none (OCR only)")
         return True
 
+    # -- fenetre dimensionnee sur les cartes ---------------------------------
+    def _content_box(self, items) -> tuple[int, int, int, int] | None:
+        """Boite englobante des items (coords du jeu), quantifiee a 32 px.
+
+        La quantification evite un redimensionnement a chaque micro-mouvement de carte :
+        la fenetre ne bouge que quand les cartes changent vraiment de zone.
+        """
+        regions = [it.region for it in items if getattr(it, "region", None) is not None]
+        if not regions:
+            return None
+        pad = 48
+        step = 32
+        x0 = max(0, (min(r.x for r in regions) - pad) // step * step)
+        y0 = max(0, (min(r.y for r in regions) - pad) // step * step)
+        x1 = (max(r.right for r in regions) + pad + step - 1) // step * step
+        y1 = (max(r.bottom for r in regions) + pad + step - 1) // step * step
+        return (x0, y0, max(step, x1 - x0), max(step, y1 - y0))
+
+    def _labels_game(self) -> list:
+        """Etiquettes peintes ramenees aux coords du jeu, pour filter_self_drawn."""
+        labels = list(getattr(self.overlay, "last_labels", []) or []) if self.overlay else []
+        sx, sy = self._label_shift
+        return [(Region(r.x + sx, r.y + sy, r.w, r.h), text) for r, text in labels]
+
+    def _paint_to_content_box(self, items, left: int, top: int,
+                              width: int, height: int) -> None:
+        """Dessine dans une fenetre colle aux cartes, pas a tout le jeu.
+
+        La fenetre fullscreen au-dessus du jeu etait ce qui le perturbait ; une fenetre
+        dimensionnee sur les cartes ne sollicite que cette zone. Redimensionnement seul
+        quand la boite quantifiee change ; le paint saute quand le contenu est identique.
+        """
+        box = self._content_box(items)
+        if box is None:
+            self.overlay.hide()
+            return
+        if self.overlay.hidden:
+            self.overlay.show()
+        if box != self._overlay_box:
+            self._overlay_box = box
+            bx, by, bw, bh = box
+            self.overlay.move(left + bx, top + by, bw, bh)
+        bx, by = box[0], box[1]
+        self._label_shift = (bx, by)
+        local = [replace(it, region=Region(it.region.x - bx, it.region.y - by,
+                                           it.region.w, it.region.h)) for it in items]
+        self.overlay.paint(local)
+
     def run(self, once: bool = False, dump: bool = False) -> int:
         log_path = setup_logging(self.cfg)
         self.report("CZN overlay running. " + self.keys.describe())
@@ -399,28 +449,6 @@ class OverlayApp:
                         if scanned is None:   # arret demande pendant la capture : rien a dessiner
                             break
                         frame, blocks, hits, slots, kind, offers, remove_screen = scanned
-                        # Watchdog : si le jeu est au noir depuis plusieurs cycles, l'overlay
-                        # se retire de l'ecran pour laisser le jeu respirer (il recuperere),
-                        # puis revient des que le jeu rend a nouveau. Cela garantit que le
-                        # jeu ne reste jamais enferme derriere l'overlay quand il noircit.
-                        # Le jeu est tenu au noir quand la majorite de ses pixels est
-                        # quasi-noire. Les traits que l'overlay dessine par-dessus sont
-                        # minoritaires : frame_is_blank, lui, voit ces traits et croit a tort
-                        # que l'ecran va bien, si bien que le watchdog ne se declenchait jamais.
-                        near_black = float((frame.max(axis=2) < 8).mean())
-                        if near_black > 0.9:
-                            self._dead_cycles += 1
-                        else:
-                            self._dead_cycles = 0
-                            if self._watchdog_hidden and self.overlay is not None:
-                                self._watchdog_hidden = False
-                                self.overlay.show()
-                                self.report("game renders again: overlay shown")
-                        if (self._dead_cycles >= 3 and self.overlay is not None
-                                and not self._watchdog_hidden):
-                            self._watchdog_hidden = True
-                            self.overlay.hide()
-                            self.report("game screen black: overlay hid itself so the game can recover")
                         marks_elsewhere = bool(self.cfg.get("overlay.mark_off_build", False))
                         marks_remove = bool(self.cfg.get("overlay.remove_card_marks", True))
                         items: list | None = None
@@ -458,10 +486,11 @@ class OverlayApp:
                             if marks_elsewhere:
                                 marked = offers
                                 items += self.off_build_items(offers, width, height, remove_screen=False)
-                        if items is not None and not self._watchdog_hidden:
+                        if items is not None:
+                            self._empty_cycles = 0
                             self._remove_warned = False
                             self._combat_warned = False
-                            self.overlay.paint(items)
+                            self._paint_to_content_box(items, left, top, width, height)
                             if dump:
                                 debug_dir = self.cfg.resolve(self.cfg.get("debug_dir", "debug"))
                                 debug_dir.mkdir(parents=True, exist_ok=True)
@@ -482,9 +511,12 @@ class OverlayApp:
                                          " (remove card)" if remove_screen else "", detail,
                                          self.last_screen_epiphany or "-")
                         else:
-                            # rien a dessiner sur ce cycle : effacer, sinon les cadres du cycle
-                            # precedent resteraient poses par-dessus un autre ecran
-                            self.overlay.clear()
+                            # rien a dessiner : retirer la fenetre de l'ecran (pas seulement
+                            # l'effacer) pour ne pas solliciter le jeu. Hystérésis de 2 cycles
+                            # pour ne pas clignoter quand la detection vacille d'un cycle.
+                            self._empty_cycles += 1
+                            if self._empty_cycles >= 2 and not self.overlay.hidden:
+                                self.overlay.hide()
                             self.last_signature = ()
 
                     if once:
