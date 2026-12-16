@@ -626,8 +626,7 @@ class Matcher:
     # Hauteur d'une carte du jeu ~ 2,2 x largeur du corps de texte (titre + effet).
     CARD_ASPECT = 2.2
 
-    @staticmethod
-    def _card_region(name_block, group, frame_height: int) -> Region:
+    def _card_region(self, name_block, group, frame_height: int, entry: "Entry | None" = None) -> Region:
         """Etend la zone du nom vers le corps de la carte (texte d'effet aligne dessous).
 
         L'extension est bornee a une vraie hauteur de carte : sans cette borne un titre
@@ -638,6 +637,27 @@ class Matcher:
         for block in group:
             if block is name_block:
                 continue
+            # Le nom d'une AUTRE carte (rangee voisine absorbee dans le meme groupe
+            # colonne) ne fait pas partie du corps de celle-ci : le laisser gonflait le
+            # cadre jusqu'a la rangee du dessous, et ce cadre deformait la rangee
+            # d'en dessous (les titres mal places partaient « dans tous les sens »).
+            if _title_like(block.text):
+                continue
+            # Un nom court (moins de 6 caracteres, ex. « Mend ») n'est ni « titre-like »
+            # pour _title_like ni reconnu par name_score (qui exige 6 caracteres) : il
+            # passait a travers et gonflait le cadre de la rangee du dessus. On ecarte
+            # donc tout bloc court, sans chiffre ni ponctuation, qui correspond nettement
+            # au nom d'une AUTRE carte du build. Les lignes d'effet (chiffres,
+            # ponctuation, ou texte long) ne sont jamais echos et restent au cadre.
+            if entry is not None:
+                key = normalize(block.text)
+                short_name = (4 <= len(key) <= 34 and not any(c.isdigit() for c in key)
+                              and not any(c in block.text for c in ",.;"))
+                if short_name and any(
+                    other is not entry and fuzz.ratio(candidate, key) >= self.name_threshold
+                    for candidate, other in self._names
+                ):
+                    continue
             overlap = min(name_block.right, block.right) - max(name_block.x, block.x)
             narrow = min(name_block.w, block.w)
             aligned = narrow > 0 and overlap >= 0.4 * narrow
@@ -766,7 +786,7 @@ class Matcher:
                 continue
             entry, score = self.name_score(block.text)
             if entry and score >= self.name_threshold:
-                region = self._card_region(block, blocks, frame_height)
+                region = self._card_region(block, blocks, frame_height, entry)
                 hit = CardHit(entry, region, score, "name", block.text, blocks=[block])
                 if best is None or hit.score > best.score:
                     best = hit
@@ -973,7 +993,13 @@ def _align_rows(hits: list[CardHit], frame_height: int, blocks=()) -> None:
         top_guess = min(hit.region.y for hit in row)
         left = min(hit.region.x for hit in row)
         right = max(hit.region.right for hit in row)
-        ceiling = top_guess + min(0.62 * frame_height, 2.0 * median)
+        # Plafond mesure sur la rangee elle-meme, pas sur la hauteur d'ecran : avec
+        # 0,62 * frame_height il descendait jusqu'a la rangee du dessous et en
+        # absorbait les titres, gonflant les cadres de la rangee du haut vers le bas
+        # (et « dans tous les sens »). On s'arrete au bas des cadres de la rangee,
+        # plus une marge proportionnelle a la largeur (la bordure de la carte).
+        row_bottom = max(hit.region.bottom for hit in row)
+        ceiling = row_bottom + int(0.25 * median)
         inside = [block for block in blocks
                   if top_guess - 20 <= block.y <= ceiling
                   and left <= block.x + block.w / 2.0 <= right]

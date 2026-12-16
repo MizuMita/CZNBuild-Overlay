@@ -381,34 +381,69 @@ class OverlayWindow:
             width, height = box[2] - box[0], box[3] - box[1]
         return label, width, height
 
+    @staticmethod
+    def _covered_ratio(rect: Region, other: Region) -> float:
+        """Part de `rect` qui chevauche `other` (0 = aucun, 1 = `rect` dans `other`)."""
+        width = min(rect.right, other.right) - max(rect.x, other.x)
+        height = min(rect.bottom, other.bottom) - max(rect.y, other.y)
+        if width <= 0 or height <= 0:
+            return 0.0
+        return (width * height) / max(1, rect.w * rect.h)
+
     def _place_label(self, draw: ImageDraw.ImageDraw, item, region: Region,
                      color: tuple[int, int, int], frames: list[Region],
                      label_boxes: list[Region]) -> tuple[Region, str] | None:
-        """Pose l'etiquette autour du cadre : au-dessus de la carte si possible, sinon
-        dessous, puis sur les cotes. Une etiquette ne doit jamais recouvrir une AUTRE
-        carte ni une autre etiquette ; faute de place elle n'est pas dessinee (mieux
-        qu'une disposition en surimpression qui masque le jeu)."""
+        """Pose l'etiquette autour du cadre, centre sur la carte.
+
+        Placement stable d'un cycle a l'autre (avant « ca part dans tous les sens ») :
+        1. Cote primaire d'après la POSITION de la carte (pas d'après un recouvrement qui
+           vacille) : une carte dont le haut est dans la moitie haute de l'ecran est
+           etiquetee au-dessus, une carte de la moitie basse en dessous. Dans une grille
+           a deux rangees, la rangee du haut garde « au-dessus » et la rangee du bas
+           « dessous », d'un cycle a l'autre.
+        2. Recouvrement mesure : chaque position candidate est indexee par la part de
+           carte et d'etiquettes voisines qu'elle couvrirait. Le cote primaire recoit une
+           avance (-0.02) ; il ne cede sa place que devant une position nettement moins
+           couverte. Avant, on prenait la premiere position sous un seuil de 0,2 : un
+           passage de 0,19 a 0,21 faisait sauter l'etiquette d'un cote a l'autre.
+        Si toutes les positions sont occupes, la moins couverte est quand meme posee :
+        mieux vaut une etiquette un peu superposee qui fluctue pas.
+        """
         font = self._font(max(14, int(item.label_height)))
         label, width, height = self._truncate(draw, item.label, font)
         pad = max(4, int(item.outline_width) + 3)
-        candidates = [
-            (region.x, region.y - height - 10),      # au-dessus de la carte
-            (region.x, region.bottom + pad),         # sous la carte
-            (region.x - width - pad - 12, region.y), # a gauche
-            (region.right + pad, region.y),          # a droite
-        ]
-        for x, y in candidates:
-            x = max(0, min(int(x), self.width - width - 12))
-            y = max(0, min(int(y), self.height - height - 10))
-            rect = Region(x, y, width + 12, height + 10)
-            if any(frame is not region and rect.overlaps(frame, 0.2) for frame in frames):
-                continue  # masquerait une autre carte
-            if any(rect.overlaps(box, 0.2) for box in label_boxes):
-                continue  # masquerait une autre etiquette
-            self._paint_label(draw, rect, label, width, height, color, font)
-            label_boxes.append(rect)
-            return rect, label
-        return None
+        box_w, box_h = width + 12, height + 10
+        cx = region.x + region.w // 2
+        cy = region.y + region.h // 2
+        above = (cx - box_w // 2, region.y - box_h - 6)
+        below = (cx - box_w // 2, region.bottom + pad)
+        right = (region.right + pad, cy - box_h // 2)
+        left = (region.x - box_w - pad, cy - box_h // 2)
+        # Cote primaire d'après la position de la carte, pas d'après un recouvrement qui
+        # vacille : une carte dont le haut est dans la moitie haute de l'ecran est
+        # etiquetee au-dessus, une carte de la moitie basse en dessous. Dans une grille
+        # a deux rangees, la rangee du haut garde « au-dessus » et la rangee du bas
+        # « dessous », d'un cycle a l'autre. Le recouvrement ne tranche que si le cote
+        # primaire est nettement pire (il recoit une avance au score).
+        primary_above = region.y < self.height // 2
+        candidates = [above, below, right, left] if primary_above else [below, above, right, left]
+        best: tuple[Region, float] | None = None
+        for index, (x, y) in enumerate(candidates):
+            x = max(0, min(int(x), self.width - box_w))
+            y = max(0, min(int(y), self.height - box_h))
+            rect = Region(x, y, box_w, box_h)
+            score = sum(self._covered_ratio(rect, frame) for frame in frames if frame is not region)
+            score += sum(self._covered_ratio(rect, box) for box in label_boxes)
+            if index == 0:
+                score -= 0.02  # avance au cote primaire : a egalite, il gagne
+            if best is None or score < best[1]:
+                best = (rect, score)
+        if best is None:
+            return None
+        rect, _score = best
+        self._paint_label(draw, rect, label, width, height, color, font)
+        label_boxes.append(rect)
+        return rect, label
 
     def _paint_label(self, draw: ImageDraw.ImageDraw, rect: Region, label: str,
                      width: int, height: int, color: tuple[int, int, int], font) -> None:
