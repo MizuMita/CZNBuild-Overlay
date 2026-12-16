@@ -338,129 +338,136 @@ class OverlayApp:
                 if not self._poll_hotkeys():
                     running = False
                     break
-                bounds = self.bounds()
-                if bounds is None:
-                    self.last_frames = (0, 0)
-                    if not self._missing_warned:
-                        self._missing_warned = True
-                        self.report("game window not found: the overlay shows nothing. "
-                                    "Run the game in windowed mode (not fullscreen).")
-                        log.info("game window not found: waiting, nothing drawn")
-                    if self.overlay is not None:
-                        self.overlay.clear()
-                        if not self.overlay.pump():
+                # Un cycle defaillant ne doit pas tuer l'overlay : l'erreur est journalisee
+                # et la boucle passe au cycle suivant (avant, une seule exception montait
+                # jusqu'au fil et fermait tout — « ca crash au bout de quelques secondes »).
+                try:
+                    bounds = self.bounds()
+                    if bounds is None:
+                        self.last_frames = (0, 0)
+                        if not self._missing_warned:
+                            self._missing_warned = True
+                            self.report("game window not found: the overlay shows nothing. "
+                                        "Run the game in windowed mode (not fullscreen).")
+                            log.info("game window not found: waiting, nothing drawn")
+                        if self.overlay is not None:
+                            self.overlay.clear()
+                            if not self.overlay.pump():
+                                break
+                        if once:
                             break
-                    if once:
-                        break
-                    if _sleep_interruptible(1.0, lambda: self.stop_requested):
-                        break
-                    continue
-                self._missing_warned = False
-                left, top, width, height, source = bounds
-                if self.overlay is None:
-                    self.overlay = OverlayWindow(left, top, width, height)
-                    self.overlay.create()
-                    self.report(f"overlay placed on: {source} {width}x{height} @ ({left},{top})")
-                elif (left, top, width, height) != self.last_frames:
-                    self.overlay.move(left, top, width, height)
-                    self.report(f"overlay moved/resized: {source} {width}x{height}")
-                self.last_frames = (left, top, width, height)
+                        if _sleep_interruptible(1.0, lambda: self.stop_requested):
+                            break
+                        continue
+                    self._missing_warned = False
+                    left, top, width, height, source = bounds
+                    if self.overlay is None:
+                        self.overlay = OverlayWindow(left, top, width, height)
+                        self.overlay.create()
+                        self.report(f"overlay placed on: {source} {width}x{height} @ ({left},{top})")
+                    elif (left, top, width, height) != self.last_frames:
+                        self.overlay.move(left, top, width, height)
+                        self.report(f"overlay moved/resized: {source} {width}x{height}")
+                    self.last_frames = (left, top, width, height)
 
-                # Rappel a chaque cycle : sans lui, un Alt+Tab laisse l'overlay vivant mais
-                # enterre sous le jeu (le jeu est topmost lui aussi) et rien ne revient.
-                if not self.overlay.ensure_topmost():
-                    log.info("overlay window lost: recreating it")
-                    try:
-                        self.overlay.close()
-                    except Exception:
-                        pass
-                    self.overlay = OverlayWindow(left, top, width, height)
-                    self.overlay.create()
-                    self.overlay.ensure_topmost()
-                    self.last_signature = ()
-                    self.report("overlay recreated: its window had disappeared from the screen")
-
-                if not self.overlay.pump():
-                    break
-
-                if not self.enabled:
-                    self.overlay.clear()
-                else:
-                    scanned = self.scan((left, top), width, height)
-                    if scanned is None:   # arret demande pendant la capture : rien a dessiner
-                        break
-                    frame, blocks, hits, slots, kind, offers, remove_screen = scanned
-                    marks_elsewhere = bool(self.cfg.get("overlay.mark_off_build", False))
-                    marks_remove = bool(self.cfg.get("overlay.remove_card_marks", True))
-                    items: list | None = None
-                    marked: list = []
-                    if kind == "combat" and bool(self.cfg.get("overlay.hide_in_combat", True)):
-                        # En combat la main du joueur occupe le bas de l'ecran : ses cartes
-                        # sont inclinées, deja connues, et les cadres y seraient mal poses.
-                        # Le menu force « Select a card to Discard » en est une etape : y
-                        # encadrer la main n'apporte rien. L'overlay ne sert que sur les
-                        # ecrans de choix -> il s'efface.
-                        self.overlay.clear()
+                    # Rappel a chaque cycle : sans lui, un Alt+Tab laisse l'overlay vivant mais
+                    # enterre sous le jeu (le jeu est topmost lui aussi) et rien ne revient.
+                    if not self.overlay.ensure_topmost():
+                        log.info("overlay window lost: recreating it")
+                        try:
+                            self.overlay.close()
+                        except Exception:
+                            pass
+                        self.overlay = OverlayWindow(left, top, width, height)
+                        self.overlay.create()
+                        self.overlay.ensure_topmost()
                         self.last_signature = ()
-                        if not self._combat_warned:
-                            self._combat_warned = True
-                            self.report("combat: overlay hidden (press F8 to force it back)")
-                            log.info("combat screen: overlay hidden")
-                    elif remove_screen and marks_remove:
-                        # Ecran « Remove card » du shop : le jeu y montre les cartes DU DECK.
-                        # Le rouge designe celles qui ne font pas partie du build (a detruire) ;
-                        # les cartes du build restent encadrees de la couleur du personnage :
-                        # ce sont celles a garder. C'est le seul ecran ou « a supprimer » veut
-                        # litteralement dire supprimer.
-                        items = self.draw_items(hits, width, height, keep_label="In build")
-                        marked = offers
-                        items += self.off_build_items(offers, width, height, remove_screen=True)
-                    elif remove_screen and bool(self.cfg.get("overlay.hide_on_remove_card", True)):
-                        # ancien comportement : ecran masque (garde si le marquage est desactive)
+                        self.report("overlay recreated: its window had disappeared from the screen")
+
+                    if not self.overlay.pump():
+                        break
+
+                    if not self.enabled:
                         self.overlay.clear()
-                        if not self._remove_warned:
-                            self._remove_warned = True
-                            self.report("shop \"Remove card\" screen: overlay hidden")
-                            log.info("shop \"Remove card\" screen: overlay hidden")
                     else:
-                        items = self.draw_items(hits, width, height)
-                        if marks_elsewhere:
+                        scanned = self.scan((left, top), width, height)
+                        if scanned is None:   # arret demande pendant la capture : rien a dessiner
+                            break
+                        frame, blocks, hits, slots, kind, offers, remove_screen = scanned
+                        marks_elsewhere = bool(self.cfg.get("overlay.mark_off_build", False))
+                        marks_remove = bool(self.cfg.get("overlay.remove_card_marks", True))
+                        items: list | None = None
+                        marked: list = []
+                        if kind == "combat" and bool(self.cfg.get("overlay.hide_in_combat", True)):
+                            # En combat la main du joueur occupe le bas de l'ecran : ses cartes
+                            # sont inclinées, deja connues, et les cadres y seraient mal poses.
+                            # Le menu force « Select a card to Discard » en est une etape : y
+                            # encadrer la main n'apporte rien. L'overlay ne sert que sur les
+                            # ecrans de choix -> il s'efface.
+                            self.overlay.clear()
+                            self.last_signature = ()
+                            if not self._combat_warned:
+                                self._combat_warned = True
+                                self.report("combat: overlay hidden (press F8 to force it back)")
+                                log.info("combat screen: overlay hidden")
+                        elif remove_screen and marks_remove:
+                            # Ecran « Remove card » du shop : le jeu y montre les cartes DU DECK.
+                            # Le rouge designe celles qui ne font pas partie du build (a detruire) ;
+                            # les cartes du build restent encadrees de la couleur du personnage :
+                            # ce sont celles a garder. C'est le seul ecran ou « a supprimer » veut
+                            # litteralement dire supprimer.
+                            items = self.draw_items(hits, width, height, keep_label="In build")
                             marked = offers
-                            items += self.off_build_items(offers, width, height, remove_screen=False)
-                    if items is not None:
-                        self._remove_warned = False
-                        self._combat_warned = False
-                        self.overlay.paint(items)
-                        if dump:
-                            debug_dir = self.cfg.resolve(self.cfg.get("debug_dir", "debug"))
-                            debug_dir.mkdir(parents=True, exist_ok=True)
-                            out = debug_dir / "overlay_preview.png"
-                            self.overlay.build_image(items).save(out)
-                            print(f"overlay preview (what would be drawn): {out}")
-                        signature = tuple(sorted(
-                            [(h.entry.name, h.region.x, h.region.y) for h in hits]
-                            + [("to remove", o.region.x, o.region.y) for o in marked]
-                        ))
-                        if signature != self.last_signature:
-                            self.last_signature = signature
-                            detail = " | ".join(
-                                f"{h.entry.name}[{h.badge or '-'}]" + (f" {h.verdict}" if h.verdict else "")
-                                for h in hits) or "none"
-                            log.info("%d build card(s) | %d to remove | OCR %d blocks | screen %s%s | %s | god read: %s",
-                                     len(hits), len(marked), len(blocks), kind,
-                                     " (remove card)" if remove_screen else "", detail,
-                                     self.last_screen_epiphany or "-")
-                    else:
-                        # rien a dessiner sur ce cycle : effacer, sinon les cadres du cycle
-                        # precedent resteraient poses par-dessus un autre ecran
-                        self.overlay.clear()
-                        self.last_signature = ()
+                            items += self.off_build_items(offers, width, height, remove_screen=True)
+                        elif remove_screen and bool(self.cfg.get("overlay.hide_on_remove_card", True)):
+                            # ancien comportement : ecran masque (garde si le marquage est desactive)
+                            self.overlay.clear()
+                            if not self._remove_warned:
+                                self._remove_warned = True
+                                self.report("shop \"Remove card\" screen: overlay hidden")
+                                log.info("shop \"Remove card\" screen: overlay hidden")
+                        else:
+                            items = self.draw_items(hits, width, height)
+                            if marks_elsewhere:
+                                marked = offers
+                                items += self.off_build_items(offers, width, height, remove_screen=False)
+                        if items is not None:
+                            self._remove_warned = False
+                            self._combat_warned = False
+                            self.overlay.paint(items)
+                            if dump:
+                                debug_dir = self.cfg.resolve(self.cfg.get("debug_dir", "debug"))
+                                debug_dir.mkdir(parents=True, exist_ok=True)
+                                out = debug_dir / "overlay_preview.png"
+                                self.overlay.build_image(items).save(out)
+                                print(f"overlay preview (what would be drawn): {out}")
+                            signature = tuple(sorted(
+                                [(h.entry.name, h.region.x, h.region.y) for h in hits]
+                                + [("to remove", o.region.x, o.region.y) for o in marked]
+                            ))
+                            if signature != self.last_signature:
+                                self.last_signature = signature
+                                detail = " | ".join(
+                                    f"{h.entry.name}[{h.badge or '-'}]" + (f" {h.verdict}" if h.verdict else "")
+                                    for h in hits) or "none"
+                                log.info("%d build card(s) | %d to remove | OCR %d blocks | screen %s%s | %s | god read: %s",
+                                         len(hits), len(marked), len(blocks), kind,
+                                         " (remove card)" if remove_screen else "", detail,
+                                         self.last_screen_epiphany or "-")
+                        else:
+                            # rien a dessiner sur ce cycle : effacer, sinon les cadres du cycle
+                            # precedent resteraient poses par-dessus un autre ecran
+                            self.overlay.clear()
+                            self.last_signature = ()
 
-                if once:
-                    running = False
+                    if once:
+                        running = False
 
-                if not self.overlay.pump():
-                    break
+                    if not self.overlay.pump():
+                        break
+                except Exception as exc:
+                    log.exception("overlay cycle error: %s", exc)
+                    self.report(f"overlay cycle error: {exc}")
                 elapsed = time.time() - started
                 rate = float(self.cfg.get("detect.scan_fps", 1.5))  # relu a chaque cycle : reglable depuis l'interface
                 if _sleep_interruptible(max(0.05, 1.0 / max(0.5, rate) - elapsed),
