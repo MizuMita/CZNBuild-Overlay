@@ -65,6 +65,7 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 
 SW_SHOWNOACTIVATE = 4
+SW_HIDE = 0
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
@@ -162,6 +163,7 @@ class OverlayWindow:
         self._registered = False
         self._last_paint_key: tuple | None = None
         self._last_topmost_fix = 0.0
+        self.hidden = False   # masque volontaire (watchdog) : ne pas rappeler au-dessus du jeu
         self._wnd_proc = WNDPROCTYPE(self._wnd_proc)  # reference garde vie
 
     # -- creation ---------------------------------------------------------
@@ -573,6 +575,8 @@ class OverlayWindow:
         """
         if not self.hwnd or not user32.IsWindow(self.hwnd):
             return False
+        if self.hidden:
+            return True   # retiree volontairement par le watchdog : ne pas la rappeler au-dessus du jeu
         if not user32.IsWindowVisible(self.hwnd):
             user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
         # Le re-ordonnancement Z (SetWindowPos HWND_TOP) a CHAQUE cycle sollicitait le jeu
@@ -596,6 +600,19 @@ class OverlayWindow:
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
             )
         return bool(user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+
+    # -- masque volontaire (watchdog) --------------------------------------
+    def hide(self) -> None:
+        """Retire la fenetre de l'ecran sans la detruire : laisse le jeu noir respirer."""
+        self.hidden = True
+        if self.hwnd:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+
+    def show(self) -> None:
+        """Reaffiche la fenetre masquee par le watchdog, sans voler le focus."""
+        self.hidden = False
+        if self.hwnd:
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
 
     # -- messages ----------------------------------------------------------
     def pump(self) -> bool:

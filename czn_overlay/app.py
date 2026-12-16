@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from .capture import ScreenGrabber, WindowPixelGrabber, find_game_window, primary_monitor_region
 from .config import load_config
@@ -79,6 +80,10 @@ class OverlayApp:
         self.profile: str | None = cfg.get("detect.active_profile")
         self.slot_order: list[int] = [c.slot for c in self.deck.characters] or [1, 2, 3]
         self.last_signature: tuple = ()
+        # Watchdog auto-reparateur : nombre de cycles consecutifs avec un jeu au noir,
+        # et l'etat « fenetre retiree par le watchdog ».
+        self._dead_cycles = 0
+        self._watchdog_hidden = False
         self.last_frames: tuple = (0, 0)
         self.report = report or (lambda text: print(text))
         self.stop_requested = False
@@ -394,6 +399,28 @@ class OverlayApp:
                         if scanned is None:   # arret demande pendant la capture : rien a dessiner
                             break
                         frame, blocks, hits, slots, kind, offers, remove_screen = scanned
+                        # Watchdog : si le jeu est au noir depuis plusieurs cycles, l'overlay
+                        # se retire de l'ecran pour laisser le jeu respirer (il recuperere),
+                        # puis revient des que le jeu rend a nouveau. Cela garantit que le
+                        # jeu ne reste jamais enferme derriere l'overlay quand il noircit.
+                        # Le jeu est tenu au noir quand la majorite de ses pixels est
+                        # quasi-noire. Les traits que l'overlay dessine par-dessus sont
+                        # minoritaires : frame_is_blank, lui, voit ces traits et croit a tort
+                        # que l'ecran va bien, si bien que le watchdog ne se declenchait jamais.
+                        near_black = float((frame.max(axis=2) < 8).mean())
+                        if near_black > 0.9:
+                            self._dead_cycles += 1
+                        else:
+                            self._dead_cycles = 0
+                            if self._watchdog_hidden and self.overlay is not None:
+                                self._watchdog_hidden = False
+                                self.overlay.show()
+                                self.report("game renders again: overlay shown")
+                        if (self._dead_cycles >= 3 and self.overlay is not None
+                                and not self._watchdog_hidden):
+                            self._watchdog_hidden = True
+                            self.overlay.hide()
+                            self.report("game screen black: overlay hid itself so the game can recover")
                         marks_elsewhere = bool(self.cfg.get("overlay.mark_off_build", False))
                         marks_remove = bool(self.cfg.get("overlay.remove_card_marks", True))
                         items: list | None = None
@@ -431,7 +458,7 @@ class OverlayApp:
                             if marks_elsewhere:
                                 marked = offers
                                 items += self.off_build_items(offers, width, height, remove_screen=False)
-                        if items is not None:
+                        if items is not None and not self._watchdog_hidden:
                             self._remove_warned = False
                             self._combat_warned = False
                             self.overlay.paint(items)
