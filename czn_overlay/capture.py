@@ -1,11 +1,14 @@
 """Capture d'ecran: localise la fenetre du jeu et en lit des zones (lecture seule).
 
-Aucune interaction avec le jeu: il s'agit uniquement de lire des pixels deja affiches.
+Lecture de pixels deja affiches. La capture par fenetre (PrintWindow) envoie
+WM_PRINTCLIENT a la fenetre du jeu et peut se bloquer si celle-ci ne repond pas :
+elle est donc chronometree et repliee sur la capture d'ecran (voir WindowPixelGrabber).
 """
 
 from __future__ import annotations
 
 import ctypes
+import threading
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,12 +224,27 @@ class WindowPixelGrabber:
 
     Interet decisif : l'overlay n'est pas dans l'image. Sinon l'overlay lirait ses
     propres etiquettes de carte par OCR et se mettrait a les surligner elles-memes.
-    Lecture de pixels deja affiches : rien n'est envoye au jeu.
+
+    Attention : PrintWindow est SYNCHRONE. Il envoie WM_PRINTCLIENT a la procedure
+    de fenetre du jeu et attend son retour. Un jeu fenetre Unity en pleine
+    transition de scene peut cesser de repondre : PrintWindow bloque alors
+    l'appelant indefiniment (observe sur CZN : boucle d'overlay silencieuse, jeu
+    reste au noir tant que l'overlay est actif). PrintWindow tourne donc dans un
+    fil de travail daemon avec un delai ; au-de-la, ou si la fenetre refuse, elle
+    est marquee echouee et l'appelant bascule sur la capture d'ecran. Apres
+    plusieurs blocages consecutifs, la fenetre reste degadee pour la session.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, timeout: float = 0.4, max_stalls: int = 3) -> None:
         self._cache: dict[tuple[int, int, int], dict] = {}
         self.failed: set[int] = set()
+        self._timeout = timeout
+        self._max_stalls = max_stalls
+        self._stalls = 0
+        self._worker = None
+        self._worker_done = threading.Event()
+        self._worker_result = None
+        self._worker_lock = threading.Lock()
 
     def _buffers(self, hwnd: int, width: int, height: int) -> dict | None:
         key = (hwnd, width, height)
@@ -256,28 +274,62 @@ class WindowPixelGrabber:
         self._cache[key] = entry
         return entry
 
+    def _print_job(self, hwnd: int, entry: dict, width: int, height: int) -> None:
+        """Tour de travail : PrintWindow + copie des pixels. Ne leve jamais d'exception.
+
+        Peut rester bloquee indefiniment si la fenetre du jeu ne repond pas a
+        WM_PRINTCLIENT ; l'appelant vit ce blocage via un delai et ne l'attend pas.
+        """
+        try:
+            ok = user32.PrintWindow(wintypes.HWND(hwnd), entry["mem_dc"], PW_RENDERFULLCONTENT)
+            result = None
+            if ok:
+                copied = gdi32.GetBitmapBits(entry["bitmap"], entry["size"], entry["buffer"])
+                if copied:
+                    image = np.frombuffer(entry["buffer"], dtype=np.uint8, count=entry["size"])
+                    result = image.reshape(height, width, 4)[:, :, :3].copy()
+            self._worker_result = result
+        except Exception:
+            self._worker_result = None
+        finally:
+            self._worker_done.set()
+
     def grab(self, hwnd: int, width: int, height: int) -> np.ndarray | None:
-        """Image BGR du contenu de la fenetre, ou None si la fenetre refuse PrintWindow."""
+        """Image BGR du contenu de la fenetre, ou None si PrintWindow refuse ou bloque.
+
+        Jamais plus d'un fil de travail a la fois : si le PrintWindow precedent
+        bloque encore, ce cycle-ci bascule directement sur la capture d'ecran.
+        """
         if not hwnd or (hwnd, width, height) in self.failed:
             return None
         entry = self._buffers(hwnd, width, height)
         if entry is None:
             self.failed.add(hwnd)
             return None
-        ok = user32.PrintWindow(wintypes.HWND(hwnd), entry["mem_dc"], PW_RENDERFULLCONTENT)
-        if not ok:
+        with self._worker_lock:
+            if self._worker is not None and self._worker.is_alive():
+                return None   # blocage precedant toujours en cours : pas de deuxieme PrintWindow
+            self._worker_done.clear()
+            self._worker_result = None
+            self._worker = threading.Thread(
+                target=self._print_job, args=(hwnd, entry, width, height), daemon=True,
+            )
+            self._worker.start()
+        if not self._worker_done.wait(self._timeout):
+            # Le jeu ne repond pas a PrintWindow : on le note, l'appelant bascule.
+            self._stalls += 1
+            if self._stalls >= self._max_stalls:
+                self.failed.add(hwnd)   # degadee pour le reste de la session
+            return None
+        image = self._worker_result
+        if image is None:
             self.failed.add(hwnd)
             return None
-        copied = gdi32.GetBitmapBits(entry["bitmap"], entry["size"], entry["buffer"])
-        if not copied:
-            self.failed.add(hwnd)
-            return None
-        image = np.frombuffer(entry["buffer"], dtype=np.uint8, count=entry["size"])
-        image = image.reshape(height, width, 4)[:, :, :3].copy()
         if frame_is_blank(image):
             # Fenetre 3D qui ne rend rien dans un bitmap GDI : on le note, l'appelant bascule.
             self.failed.add(hwnd)
             return None
+        self._stalls = 0
         return image
 
     def release(self) -> None:

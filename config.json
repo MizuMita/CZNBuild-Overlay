@@ -155,8 +155,8 @@
   "log_file": "logs/run.log",
   "debug_dir": "debug",
   "capture": {
-    "mode": "window",
-    "_comment": "window = the game window's own content (the overlay is not part of the image). auto = try the window, then the screen. screen = full screenshot."
+    "mode": "screen",
+    "_comment": "window = PrintWindow on the game window (synchronous; can stall on a Unity game mid-transition). auto = try window, then screen. screen = full screenshot; the overlay filters its own drawn labels from it. screen is the safe default: it never touches the game's thread."
   },
   "_comment": "CZN overlay settings. Coordinates are screen pixels (windowed mode, 1904x1071)."
 }
