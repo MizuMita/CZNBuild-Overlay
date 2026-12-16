@@ -935,6 +935,17 @@ class Matcher:
             self._classify_epiphany(hit, hit.blocks, blocks)
         self.last_offers = self._collect_offers(unmatched, merged, image_width, frame_height,
                                                 self.last_remove_screen)
+        if slots:
+            # Une carte hors-build posee sur une zone calibree cale son cadre sur la zone,
+            # comme les cartes du build : sans cela son cadre, mesure sur le texte seul,
+            # reste plus petit ou decale que la carte (« ne s'adapte pas autour de la
+            # carte »). On ne cale que si le centre de l'offre tombe dans la zone ou que
+            # l'offre la recouvre nettement, pour ne pas toucher une offre hors zones.
+            for offer in self.last_offers:
+                for slot in slots:
+                    if _center_in(slot, offer.region) or _overlap_ratio(offer.region, slot) >= 0.3:
+                        offer.region = slot
+                        break
         return merged
 
 
