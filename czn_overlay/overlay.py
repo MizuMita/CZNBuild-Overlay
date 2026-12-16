@@ -243,6 +243,11 @@ class OverlayWindow:
         self._old_bitmap = gdi32.SelectObject(self._mem_dc, bitmap)
         self._bitmap = bitmap
         self._buffer = (ctypes.c_ubyte * (self.width * self.height * 4)).from_address(bits.value)
+        # Remplir immediatement de la couleur cle (transparent) : CreateDIBSection laisse
+        # le DIB non initialise (souvent noir), donc entre la creation / un redimensionnement
+        # et le premier paint l'overlay montrait un rectangle noir opaque par-dessus le jeu
+        # (« ecran noir »). Le colorkey ne peut plus le masquer : tout est deja cle.
+        self._buffer[:] = bytes((255, 0, 255, 255)) * (self.width * self.height)
 
     # -- rendu ------------------------------------------------------------
     def _font(self, size: int):
