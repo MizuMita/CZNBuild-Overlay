@@ -62,6 +62,7 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
 
 SW_SHOWNOACTIVATE = 4
 SWP_NOSIZE = 0x0001
@@ -200,10 +201,43 @@ class OverlayWindow:
             return 0
         return user32.DefWindowProcW(hwnd, message, wparam, lparam)
 
+    def _destroy_stale_overlays(self) -> None:
+        """Detruit les fenetres « CZN Overlay» orphannees d'un run precedent.
+
+        Un run tue brutalement (Force / crash) laisse sa fenetre derriere lui : le fil
+        qui la possedait est mort, mais Windows/DWM la conserve et la dessine opaque
+        au-dessus du jeu. Elle masque alors le jeu (ecran blanc ou noir) alors que le
+        jeu, lui, va bien. On purge les fenetres du meme titre dont le processus
+        proprietaire n'est pas celui-ci ; la fenetre de ce processus est preservee.
+        """
+        current = kernel32.GetCurrentProcessId()
+        victims: list[int] = []
+        buf = ctypes.create_unicode_buffer(256)
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def callback(hwnd, _lparam) -> bool:
+            user32.GetWindowTextW(wintypes.HWND(hwnd), buf, 256)
+            if buf.value == self.title:
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+                if pid.value and pid.value != current:
+                    victims.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(enum_proc(callback), 0)
+        for hwnd in victims:
+            try:
+                user32.DestroyWindow(wintypes.HWND(hwnd))
+            except Exception:
+                pass
+
     def create(self) -> None:
         self._register_class()
+        self._destroy_stale_overlays()
         instance = kernel32.GetModuleHandleW(None)
-        styles = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        # WS_EX_NOACTIVATE : la fenetre ne prend jamais le focus, le jeu garde le sien.
+        styles = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
+                  | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
         hwnd = user32.CreateWindowExW(
             styles, self.CLASS_NAME, self.title, WS_POPUP,
             self.left, self.top, self.width, self.height,
